@@ -1,0 +1,44 @@
+// firestore.rules — proyecto xocoxtly-pos-00 (POS + app de clientes)
+// Publicar en Firebase Console → Firestore → Reglas.
+// El POS todavía no usa Firebase Auth: sus colecciones quedan abiertas; cualquier
+// colección que no esté aquí queda bloqueada.
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // POS
+    match /orders/{id}             { allow read, write: if true; }
+    match /order_items/{id}        { allow read, write: if true; }
+    match /daily_cuts/{id}         { allow read, write: if true; }
+    match /counters/{id}           { allow read, write: if true; }
+    match /clients/{id}            { allow read, write: if true; }
+    match /point_transactions/{id} { allow read, write: if true; }
+    match /merma/{id}              { allow read, write: if true; }
+    match /fcm_tokens/{id}         { allow read, write: if true; }
+    match /device_codes/{id}       { allow read, write: if true; }
+    match /authorized_devices/{id} { allow read, write: if true; }
+    match /config/{id}             { allow read, write: if true; }
+
+    // App de clientes (xocoxtly-customer)
+    match /online_orders/{orderId} {
+      allow get: if true;
+      allow create: if
+        request.resource.data.keys().hasOnly([
+          'code','channel','status','active','type','customer','address','addressRef',
+          'scheduledTime','payment','invoice','note','items','subtotal','menuVersion',
+          'clientVersion','createdAt','updatedAt'])
+        && request.resource.data.status == 'pending'
+        && request.resource.data.active == true
+        && request.resource.data.channel == 'app'
+        && request.resource.data.type in ['delivery','pickup']
+        && request.resource.data.items is list
+        && request.resource.data.items.size() > 0
+        && request.resource.data.items.size() <= 40
+        && request.resource.data.customer.phone is string
+        && request.resource.data.customer.phone.size() == 10
+        && request.resource.data.createdAt == request.time;
+      allow list, update: if true;
+      allow delete: if false;
+    }
+  }
+}

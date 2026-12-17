@@ -1,0 +1,113 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width,initial-scale=1.0,maximum-scale=1.0,user-scalable=no,viewport-fit=cover">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+<meta http-equiv="Cache-Control" content="no-cache, no-store, must-revalidate">
+<meta http-equiv="Pragma" content="no-cache">
+<meta http-equiv="Expires" content="0">
+<title>Xocoxtly · POS</title>
+
+  <!-- PWA -->
+  <link rel="manifest" href="/manifest.json"/>
+  <meta name="theme-color" content="#0b2d35"/>
+  <meta name="apple-mobile-web-app-title" content="Xocoxtly"/>
+  <link rel="apple-touch-icon" href="/apple-touch-icon.png"/>
+  <link rel="icon" type="image/png" sizes="192x192" href="/icon-192.png"/>
+<script src="https://www.gstatic.com/firebasejs/10.7.1/firebase-app-compat.js"></script>
+<script src="https://www.gstatic.com/firebasejs/10.7.1/firebase-firestore-compat.js"></script>
+  <script src="https://www.gstatic.com/firebasejs/10.7.1/firebase-messaging-compat.js"></script>
+<script src="https://unpkg.com/react@18/umd/react.production.min.js"></script>
+<script src="https://unpkg.com/react-dom@18/umd/react-dom.production.min.js"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/jspdf/2.5.1/jspdf.umd.min.js" defer></script>
+<style>
+*{box-sizing:border-box;margin:0;padding:0}
+html,body{min-height:100%;-webkit-overflow-scrolling:touch}
+#root{min-height:100%;min-height:100dvh;display:flex;flex-direction:column}
+body{background:#f5f4f0;font-family:-apple-system,'Segoe UI',Helvetica,sans-serif;color:#1a1a18;font-size:16px;-webkit-tap-highlight-color:transparent;-webkit-text-size-adjust:100%}
+::-webkit-scrollbar{width:5px;height:5px}
+::-webkit-scrollbar-thumb{background:#ccc;border-radius:3px}
+input,textarea,select{font-family:inherit;font-size:15px;color:#1a1a18;background:#fff;border:1.5px solid #d8d5ce;border-radius:10px;padding:12px 14px;width:100%;outline:none;transition:border-color .15s,box-shadow .15s;-webkit-appearance:none;min-height:48px}
+input:focus,textarea:focus,select:focus{border-color:#4a9a35;box-shadow:0 0 0 3px #4a9a3515}
+input::placeholder,textarea::placeholder{color:#b0aaa0}
+input[type=number]{-moz-appearance:textfield}
+button{font-family:inherit;cursor:pointer;border:none;border-radius:10px;font-weight:700;font-size:15px;transition:opacity .15s,transform .1s;touch-action:manipulation;min-height:48px;-webkit-tap-highlight-color:transparent}
+.screen{display:flex;flex-direction:column;height:100%;overflow:hidden}
+.screen-scroll{flex:1;overflow-y:auto;overflow-x:hidden;-webkit-overflow-scrolling:touch}
+.bottom-bar{flex-shrink:0;padding-bottom:max(14px,env(safe-area-inset-bottom,14px));z-index:10;position:sticky;bottom:0;background:inherit}
+button:active{transform:scale(.97)}
+button:disabled{opacity:.38;cursor:not-allowed;transform:none!important}
+textarea{resize:none;line-height:1.6;min-height:48px}
+@keyframes fadeUp{from{opacity:0;transform:translateY(6px)}to{opacity:1;transform:none}}
+@keyframes slideUp{from{transform:translateY(100%);opacity:0}to{transform:none;opacity:1}}
+@keyframes pulseRed{0%,100%{box-shadow:0 0 0 0 rgba(220,38,38,.25)}60%{box-shadow:0 0 0 8px rgba(220,38,38,.04)}}
+.fu{animation:fadeUp .18s ease both}
+.su{animation:slideUp .22s cubic-bezier(.22,.68,0,1.1) both}
+.pulsered{animation:pulseRed 2.5s ease-in-out infinite}
+</style>
+
+  <!-- Preconnect to CDN domains for faster script loading -->
+  <link rel="preconnect" href="https://www.gstatic.com" crossorigin/>
+  <link rel="preconnect" href="https://unpkg.com" crossorigin/>
+  <link rel="preconnect" href="https://cdnjs.cloudflare.com" crossorigin/>
+  <link rel="dns-prefetch" href="https://firestore.googleapis.com"/>
+  <!-- El logo ya no va embebido en base64; se precarga como archivo y el SW lo cachea -->
+  <link rel="preload" as="image" href="/logo_oficial.jpeg"/>
+</head>
+<body>
+<div id="splash" style="position:fixed;inset:0;background:#0b2d35;display:flex;flex-direction:column;align-items:center;justify-content:center;z-index:9999;transition:opacity .3s"><div style="width:72px;height:72px;border-radius:50%;background:#0f3d47;display:flex;align-items:center;justify-content:center;margin-bottom:20px;box-shadow:0 4px 20px rgba(0,0,0,.4)"><span style="font-size:36px">🌿</span></div><p style="color:#7dd8e8;font-size:13px;letter-spacing:3px;font-family:sans-serif">XOCOXTLY</p><div style="margin-top:20px;width:36px;height:3px;background:#0f6b7a;border-radius:2px;animation:pulse 1s ease-in-out infinite"></div></div>
+<style>@keyframes pulse{0%,100%{opacity:.3;transform:scaleX(.6)}50%{opacity:1;transform:scaleX(1)}}</style>
+<div id="root"></div>
+
+
+<!--APP_BUNDLE-->
+  <!-- Firebase Messaging SDK + PWA install prompt + Service Worker (consolidated) -->
+  <script>
+    // Capture install prompt for manual trigger
+    window.__pwaPrompt = null;
+    window.addEventListener('beforeinstallprompt', e => {
+      e.preventDefault();
+      window.__pwaPrompt = e;
+      const btn = document.getElementById('pwa-install-btn');
+      if (btn) btn.style.display = 'flex';
+    });
+    window.addEventListener('appinstalled', () => {
+      window.__pwaPrompt = null;
+      const btn = document.getElementById('pwa-install-btn');
+      if (btn) btn.style.display = 'none';
+    });
+
+    // Service Worker registration — single source of truth.
+    // The SW itself clears caches on activate (see service-worker.js), so we DO NOT
+    // unregister-and-reregister on every page load (that was causing churn that
+    // disrupted Firestore connections after navigating back).
+    if ('serviceWorker' in navigator) {
+      window.addEventListener('load', async () => {
+        try {
+          const reg = await navigator.serviceWorker.register('/service-worker.js');
+          window.__swReg = reg;
+          console.log('[Xocoxtly] SW registrado:', reg.scope);
+
+          // FCM token registration (best-effort; won't block app)
+          try {
+            if (typeof firebase !== 'undefined' && firebase.apps && firebase.apps.length > 0) {
+              const messaging = firebase.messaging();
+              const token = await messaging.getToken({
+                vapidKey: 'BHzbPKBxEsfXNaIXn2OO5Ya6md_GRBOyeuJzcEGO_mm97mapE9jnCYNNDuVD2NsXhPA-KLsomLgbSRwVx3arLBw',
+                serviceWorkerRegistration: reg,
+              });
+              if (token) { window.__fcmToken = token; console.log('[Xocoxtly] FCM token OK'); }
+            }
+          } catch (e) { console.warn('[Xocoxtly] FCM init:', e.message); }
+        } catch (err) {
+          console.warn('[Xocoxtly] SW error:', err);
+        }
+      });
+    }
+  </script>
+</body>
+
+</html>

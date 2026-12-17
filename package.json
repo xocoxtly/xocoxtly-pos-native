@@ -1,0 +1,13 @@
+{
+  "name": "xocotl-gastronomic-advisor-native",
+  "version": "1.1.0",
+  "description": "Xocoxtly POS — PWA nativa (precompila JSX a JS y reensambla index.html)",
+  "private": true,
+  "scripts": {
+    "build": "node build.mjs",
+    "watch": "node build.mjs --watch"
+  },
+  "devDependencies": {
+    "esbuild": "^0.27.7"
+  }
+}
