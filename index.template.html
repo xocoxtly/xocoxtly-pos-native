@@ -37,6 +37,12 @@ input[type=number]{-moz-appearance:textfield}
 button{font-family:inherit;cursor:pointer;border:none;border-radius:10px;font-weight:700;font-size:15px;transition:opacity .15s,transform .1s;touch-action:manipulation;min-height:48px;-webkit-tap-highlight-color:transparent}
 .screen{display:flex;flex-direction:column;height:100%;overflow:hidden}
 .screen-scroll{flex:1;overflow-y:auto;overflow-x:hidden;-webkit-overflow-scrolling:touch}
+.tb-right{display:flex;gap:6px;align-items:center;min-width:0;flex-shrink:1;overflow-x:auto;scrollbar-width:none}
+.tb-right::-webkit-scrollbar{display:none}
+.act-grid{display:grid;grid-template-columns:1fr 1fr;gap:8px}
+.act-grid>.span2{grid-column:1/-1}
+@media (max-width:440px){.lbl-wide{display:none!important}.tb-right button{padding-left:10px!important;padding-right:10px!important}}
+@media (min-width:441px){.lbl-narrow{display:none!important}}
 .bottom-bar{flex-shrink:0;padding-bottom:max(14px,env(safe-area-inset-bottom,14px));z-index:10;position:sticky;bottom:0;background:inherit}
 button:active{transform:scale(.97)}
 button:disabled{opacity:.38;cursor:not-allowed;transform:none!important}

@@ -1839,8 +1839,9 @@ function TopBar({user,onLogout,onSwitchRole,back,title,right}) {
       {title&&<span style={{color:'rgba(255,255,255,.7)',fontSize:12,overflow:'hidden',textOverflow:'ellipsis',whiteSpace:'nowrap',flex:1,minWidth:0}}> · {title}</span>}
       {!title&&<div style={{flex:1}}/>}
       {/* Fixed-width right zone — only right prop + menu button */}
-      <div style={{display:'flex',gap:6,alignItems:'center',flexShrink:0}}>
-        {right}
+      {/* La zona de botones cede espacio (y se desplaza si no cabe); el ⋮ nunca se esconde */}
+      {right&&<div className="tb-right">{right}</div>}
+      <div style={{display:'flex',alignItems:'center',flexShrink:0}}>
         <button onClick={()=>setMenuOpen(v=>!v)}
           style={{background:'rgba(255,255,255,.2)',color:'#fff',padding:'4px 10px',borderRadius:8,fontSize:20,minHeight:38,minWidth:38,fontWeight:900,border:'1px solid rgba(255,255,255,.25)',lineHeight:1,flexShrink:0}}>
           ⋮
@@ -2779,7 +2780,7 @@ function MeseroApp({user,onLogout,onSwitchRole}) {
     <div style={{display:'flex',flexDirection:'column',minHeight:'100%',overflow:'visible',background:C.bg}}>
       <TopBar user={user} onLogout={onLogout} onSwitchRole={onSwitchRole} title="Mis Pedidos"
         right={
-          <div style={{display:'flex',gap:7}}>
+          <div style={{display:'flex',gap:6}}>
             {USE_FB&&(
               <button onClick={()=>setShowOnline(true)} className={onlinePending.length?'pulsered':''} title="Pedidos en línea"
                 style={{padding:'8px 12px',background:onlinePending.length?C.red:'#fff',color:onlinePending.length?'#fff':C.green,border:`1.5px solid ${onlinePending.length?C.red:C.green}`,borderRadius:9,fontSize:14,fontWeight:700,minHeight:40,whiteSpace:'nowrap'}}>
@@ -2788,9 +2789,9 @@ function MeseroApp({user,onLogout,onSwitchRole}) {
             )}
             <button onClick={()=>setShowMenuConsulta(true)}
               style={{padding:'8px 14px',background:'#fff',color:C.green,border:`1.5px solid ${C.green}`,borderRadius:9,fontSize:14,fontWeight:700,minHeight:40,whiteSpace:'nowrap'}}>
-              📖 Menú
+              📖<span className="lbl-wide"> Menú</span>
             </button>
-            <button onClick={()=>setShowNew(v=>!v)} style={{padding:'8px 16px',background:C.green,color:'#fff',borderRadius:9,fontSize:14,minHeight:40,whiteSpace:'nowrap'}}>+ Nuevo Pedido</button>
+            <button onClick={()=>setShowNew(v=>!v)} style={{padding:'8px 16px',background:C.green,color:'#fff',borderRadius:9,fontSize:14,minHeight:40,whiteSpace:'nowrap'}}>+ Nuevo<span className="lbl-wide"> Pedido</span></button>
           </div>
         }/>
       <ModeBanner/>
@@ -3755,10 +3756,13 @@ function OrderDetail({order,user,onBack,onLogout}) {
               })()}
             </div>
           )}
+          {/* Acciones secundarias en 2 columnas: menos alto en teléfonos */}
+          {(ord.saleType==='domicilio'||activeItems.length>0)&&(
+          <div className="act-grid">
           {/* Billete del cliente — only for domicilio */}
           {ord.saleType==='domicilio'&&(
             editingBillete?(
-              <div style={{background:'#ecfdf5',border:'1px solid #6ee7b7',borderRadius:10,padding:'10px 12px'}}>
+              <div className="span2" style={{background:'#ecfdf5',border:'1px solid #6ee7b7',borderRadius:10,padding:'10px 12px'}}>
                 <p style={{fontSize:11,fontWeight:700,color:'#065f46',marginBottom:8,letterSpacing:.4}}>💵 BILLETE DEL CLIENTE</p>
                 <div style={{display:'flex',gap:7}}>
                   <input type="number" value={billeteInput} onChange={e=>setBilleteInput(e.target.value)}
@@ -3771,41 +3775,43 @@ function OrderDetail({order,user,onBack,onLogout}) {
               </div>
             ):(
               <button onClick={()=>{setEditingBillete(true);setBilleteInput(ord.billeteCliente||'');}}
-                style={{width:'100%',padding:'11px',background:'#ecfdf5',color:'#065f46',border:'1px solid #6ee7b7',borderRadius:10,fontWeight:700,fontSize:13,textAlign:'left'}}>
+                style={{width:'100%',padding:'10px',background:'#ecfdf5',color:'#065f46',border:'1px solid #6ee7b7',borderRadius:10,fontWeight:700,fontSize:13,textAlign:'left',minHeight:44}}>
                 💵 {ord.billeteCliente>0
-                  ? `Billete $${ord.billeteCliente} → cambio $${$n(cambio)}`
-                  : 'Indicar billete del cliente (cambio)'}
+                  ? <>Billete ${ord.billeteCliente}<span className="lbl-wide"> →</span> cambio ${$n(cambio)}</>
+                  : <><span className="lbl-wide">Indicar billete del cliente (cambio)</span><span className="lbl-narrow">Billete / cambio</span></>}
               </button>
             )
           )}
 
           {activeItems.length>0&&(
             <button onClick={toggleIva}
-              style={{width:'100%',padding:'11px',background:ivaApplied?'#fffbeb':'#f8fafc',color:ivaApplied?'#92400e':C.muted,border:`1.5px solid ${ivaApplied?'#fcd34d':C.border}`,borderRadius:10,fontWeight:700,fontSize:13,textAlign:'left'}}>
+              style={{width:'100%',padding:'10px',background:ivaApplied?'#fffbeb':'#f8fafc',color:ivaApplied?'#92400e':C.muted,border:`1.5px solid ${ivaApplied?'#fcd34d':C.border}`,borderRadius:10,fontWeight:700,fontSize:13,textAlign:'left',minHeight:44}}>
               {ivaApplied
-                ? `🧾 IVA 16% aplicado: ${$f(ivaAmount)} — toca para quitar`
-                : '🧾 Agregar IVA (16%) a la cuenta'}
+                ? <>🧾 IVA {$f(ivaAmount)}<span className="lbl-wide"> aplicado — toca para quitar</span><span className="lbl-narrow"> ✕</span></>
+                : <>🧾 <span className="lbl-wide">Agregar IVA (16%) a la cuenta</span><span className="lbl-narrow">+ IVA 16%</span></>}
             </button>
           )}
           {activeItems.length>0&&(
-            <div style={{display:'flex',gap:8}}>
               <button onClick={()=>genPreviewPDF(ord)}
-                style={{flex:1,padding:'11px',background:'#eff6ff',color:C.blue,border:`1px solid ${C.blue}30`,borderRadius:10,fontWeight:700,fontSize:13}}>
-                👁 Vista Previa PDF
+                style={{padding:'10px',background:'#eff6ff',color:C.blue,border:`1px solid ${C.blue}30`,borderRadius:10,fontWeight:700,fontSize:13,minHeight:44}}>
+                👁 <span className="lbl-wide">Vista Previa </span>PDF
               </button>
+          )}
+          {activeItems.length>0&&(
               <button onClick={()=>genTicket(ord)}
-                style={{flex:1,padding:'11px',background:'#ede9fe',color:'#5b21b6',border:'1px solid #a78bfa40',borderRadius:10,fontWeight:700,fontSize:13}}>
+                style={{padding:'10px',background:'#ede9fe',color:'#5b21b6',border:'1px solid #a78bfa40',borderRadius:10,fontWeight:700,fontSize:13,minHeight:44}}>
                 🧾 Ticket
               </button>
-            </div>
+          )}
+          </div>
           )}
           <div style={{display:'flex',gap:8}}>
             <button onClick={()=>setShowMenu(true)} style={{flex:1,padding:'14px',background:C.green,color:'#fff',borderRadius:11,fontWeight:700,fontSize:15}}>
               + Agregar productos
             </button>
             <button onClick={()=>setCancelOrder(true)}
-              style={{padding:'14px 12px',background:C.redL,color:C.red,border:`1px solid ${C.red}30`,borderRadius:11,fontWeight:700,fontSize:13,flexShrink:0}}>
-              🗑 Cancelar
+              style={{padding:'14px 12px',background:C.redL,color:C.red,border:`1px solid ${C.red}30`,borderRadius:11,fontWeight:700,fontSize:13,flexShrink:0}} title="Cancelar pedido">
+              🗑<span className="lbl-wide"> Cancelar</span>
             </button>
             {ord.status==='open'&&activeItems.length>0&&!hasCart&&(
               <button onClick={requestPayment} style={{flex:1,padding:'14px',background:C.purpleL,color:C.purple,border:`1.5px solid ${C.purple}30`,borderRadius:11,fontWeight:700,fontSize:14}}>💳 Pedir Cuenta</button>
