@@ -2132,7 +2132,8 @@ const ONLINE_ST = {
   accepting:  {txt:'Aceptándose',    c:C.amber,  bg:C.amberL},
   accepted:   {txt:'Aceptado',       c:C.blue,   bg:C.blueL},
   preparing:  {txt:'En cocina',      c:C.amber,  bg:C.amberL},
-  ready:      {txt:'Listo',          c:C.green,  bg:C.greenL},
+  quality_check:{txt:'Revisión de calidad', c:C.purple, bg:C.purpleL},
+  ready:      {txt:'Validado',       c:C.green,  bg:C.greenL},
   on_the_way: {txt:'En camino',      c:C.blue,   bg:C.blueL},
   arrived:    {txt:'En domicilio',   c:C.amber,  bg:C.amberL},
   delivered:  {txt:'Entregado',      c:C.gray,   bg:C.grayL},
@@ -2143,6 +2144,10 @@ const ONLINE_REJECT_REASONS = ['Fuera de nuestra zona de entrega','Se nos agotó
 const MENU_ITEM_BY_ID = {};
 MENU.forEach(c=>c.items.forEach(i=>{ MENU_ITEM_BY_ID[i.id]={...i,catId:c.id,catName:c.name}; }));
 const onlineDoc = s => ({id:s.id, ...s.data({serverTimestamps:'estimate'})});
+// Revisión de calidad: los pedidos de la app, al quedar listos en cocina, los valida el asesor
+// antes de salir. Mientras no estén validados, el repartidor no los ve como listos.
+const needsQuality = o => !!o && o.channel==='app';
+const readyForDelivery = o => !!o && !!o.itemsReady && (!needsQuality(o) || o.qualityStatus==='validated');
 
 function useOnlineConfig(){
   const [cfg,setCfg]=useState(ONLINE_DEFAULT_CFG);
@@ -2197,7 +2202,7 @@ function onlineStatusFrom(ord, items){
   if(ord.status==='closed' && (!ord.deliveryStatus||ord.deliveryStatus==='pending')) return 'delivered';
   if(ord.deliveryStatus==='arrived') return 'arrived';
   if(ord.deliveryStatus==='in_transit') return 'on_the_way';
-  if(pedidoListo(items)) return 'ready';
+  if(pedidoListo(items)) return (needsQuality(ord) && ord.qualityStatus!=='validated') ? 'quality_check' : 'ready';
   if(items.some(i=>i.status==='in_progress'||i.status==='done')) return 'preparing';
   return 'accepted';
 }
@@ -2439,26 +2444,56 @@ function OnlineOrderCard({on,user}){
   );
 }
 
-function OnlineTrackingRow({on}){
+function OnlineTrackingRow({on,user}){
   const st=ONLINE_ST[on.status]||ONLINE_ST.accepted;
+  const [busy,setBusy]=useState(false);
+  const isDel=on.type==='delivery';
   const stopTracking=async()=>{
     if(!confirm(`¿Dejar de seguir el pedido ${on.code}? El cliente ya no verá cambios de estado.`)) return;
     try{ await db.collection(ONLINE_COL).doc(on.id).update({active:false,updatedAt:FBts()}); }catch(e){ alert(e.message); }
   };
+  const updOrder=async(patch)=>{
+    if(busy||!on.orderId) return;
+    setBusy(true);
+    try{ await db.collection('orders').doc(on.orderId).update({...patch,updatedAt:FBts()}); }
+    catch(e){ alert('No se pudo guardar: '+e.message); }
+    setBusy(false);
+  };
+  const validate=()=>updOrder({qualityStatus:'validated',qualityValidatedBy:user.name,qualityValidatedAt:FBts()});
+  const sendOut=()=>updOrder({deliveryStatus:'in_transit',deliveryBy:user.name,deliveryStartedAt:FBts()});
+  const qc=on.status==='quality_check';
+  const canSend=on.status==='ready'&&isDel;
   return (
-    <div style={{background:'#fff',border:`1px solid ${C.border}`,borderRadius:12,padding:'10px 12px',marginBottom:8,display:'flex',alignItems:'center',gap:10}}>
-      <div style={{flex:1,minWidth:0}}>
-        <div style={{display:'flex',alignItems:'center',gap:8,flexWrap:'wrap'}}>
-          <b>🌐 {on.code}</b>
-          {on.orderNumber&&<span style={{fontSize:11,color:'#b0ada5',fontWeight:600}}>#{on.orderNumber}</span>}
-          <Badge txt={st.txt} color={st.c} bg={st.bg}/>
-          {on.scheduledTime&&<span style={{fontSize:12,color:'#7a4a00',fontWeight:700}}>⏰ Pidió para las {on.scheduledTime}</span>}
+    <div className={qc?'fu pulsered':''} style={{background:qc?C.purpleL:'#fff',border:`${qc?2:1}px solid ${qc?C.purple:C.border}`,borderRadius:12,padding:'10px 12px',marginBottom:8}}>
+      <div style={{display:'flex',alignItems:'center',gap:10}}>
+        <div style={{flex:1,minWidth:0}}>
+          <div style={{display:'flex',alignItems:'center',gap:8,flexWrap:'wrap'}}>
+            <b>🌐 {on.code}</b>
+            {on.orderNumber&&<span style={{fontSize:11,color:'#b0ada5',fontWeight:600}}>#{on.orderNumber}</span>}
+            <Badge txt={st.txt} color={st.c} bg={st.bg}/>
+            {on.scheduledTime&&<span style={{fontSize:12,color:'#7a4a00',fontWeight:700}}>⏰ Pidió para las {on.scheduledTime}</span>}
+          </div>
+          <div style={{color:C.muted,fontSize:12.5,marginTop:3}}>
+            👤 {(on.customer||{}).name} · {isDel?'🛵 Domicilio':'🛍️ Recoger'} · aceptó {on.acceptedBy||'—'} · {$f(on.finalTotal||0)}
+          </div>
         </div>
-        <div style={{color:C.muted,fontSize:12.5,marginTop:3}}>
-          👤 {(on.customer||{}).name} · {on.type==='delivery'?'🛵 Domicilio':'🛍️ Recoger'} · aceptó {on.acceptedBy||'—'} · {$f(on.finalTotal||0)}
-        </div>
+        {!qc&&!canSend&&<button onClick={stopTracking} title="Dejar de seguir" style={{padding:'6px 10px',minHeight:36,fontSize:12,background:C.grayL,color:C.muted}}>Dejar de seguir</button>}
       </div>
-      <button onClick={stopTracking} title="Dejar de seguir" style={{padding:'6px 10px',minHeight:36,fontSize:12,background:C.grayL,color:C.muted}}>Dejar de seguir</button>
+      {qc&&(
+        <div style={{marginTop:10}}>
+          <div style={{fontSize:13,color:C.purple,fontWeight:700,marginBottom:8}}>🔍 Cocina lo marcó listo. Revisa presentación, cantidades y empaque antes de que salga.</div>
+          <button onClick={validate} disabled={busy} style={{width:'100%',background:C.purple,color:'#fff'}}>{busy?'Guardando…':'✓ Validado'}</button>
+        </div>
+      )}
+      {canSend&&(
+        <div style={{marginTop:10}}>
+          <div style={{fontSize:13,color:C.green,fontWeight:700,marginBottom:8}}>✓ Calidad validada{on.qualityValidatedBy?` por ${on.qualityValidatedBy}`:''}. Cuando salga, márcalo en camino.</div>
+          <button onClick={sendOut} disabled={busy} style={{width:'100%',background:C.blue,color:'#fff'}}>{busy?'Guardando…':'🛵 En camino'}</button>
+        </div>
+      )}
+      {on.status==='ready'&&!isDel&&(
+        <div style={{marginTop:8,fontSize:13,color:C.green,fontWeight:700}}>✓ Validado · el cliente ve “Listo para recoger”. Se cierra al cobrar.</div>
+      )}
     </div>
   );
 }
@@ -2562,13 +2597,14 @@ function PedidosEnLinea({user,onBack,onLogout}){
   const cfg=useOnlineConfig();
   const [tab,setTab]=useState('pedidos');
   const pending=active.filter(o=>o.status==='pending'||o.status==='accepting');
-  const tracking=active.filter(o=>!['pending','accepting'].includes(o.status)).reverse();
+  const quality=active.filter(o=>o.status==='quality_check');
+  const tracking=active.filter(o=>!['pending','accepting','quality_check'].includes(o.status)).reverse();
   return (
     <div style={{display:'flex',flexDirection:'column',minHeight:'100%',background:C.bg}}>
       <TopBar user={user} back={onBack} onLogout={onLogout} title="Pedidos en línea"
         right={<button onClick={onBack} style={{padding:'8px 14px',background:'#fff',color:C.green,borderRadius:9,fontSize:14,minHeight:40}}>← Pedidos</button>}/>
       <div style={{display:'flex',gap:6,padding:'10px 14px',background:C.card,borderBottom:`1px solid ${C.border}`}}>
-        {[['pedidos',`🌐 Pedidos${pending.length?` (${pending.length})`:''}`],['tienda','🏪 Tienda y agotados']].map(([k,l])=>(
+        {[['pedidos',`🌐 Pedidos${pending.length+quality.length?` (${pending.length+quality.length})`:''}`],['tienda','🏪 Tienda y agotados']].map(([k,l])=>(
           <button key={k} onClick={()=>setTab(k)}
             style={{flex:1,minHeight:42,fontSize:14,background:tab===k?C.green:'#eeecea',color:tab===k?'#fff':C.muted}}>{l}</button>
         ))}
@@ -2583,7 +2619,13 @@ function PedidosEnLinea({user,onBack,onLogout}){
                 🔴 La app de clientes está pausada. Actívala en “Tienda y agotados”.
               </div>
             )}
-            {pending.length===0 ? (
+            {quality.length>0&&(
+              <>
+                <p style={{color:C.purple,fontSize:12,fontWeight:800,letterSpacing:.5,margin:'0 2px 8px'}}>🔍 REVISIÓN DE CALIDAD ({quality.length})</p>
+                {quality.map(on=><OnlineTrackingRow key={on.id} on={on} user={user}/>)}
+              </>
+            )}
+            {pending.length===0 ? (quality.length>0 ? null :
               <div style={{textAlign:'center',padding:'2.5rem 1rem'}}>
                 <div style={{fontSize:48,marginBottom:10}}>🌐</div>
                 <p style={{color:C.muted,fontSize:16,fontWeight:600}}>Sin pedidos nuevos de la app</p>
@@ -2593,8 +2635,8 @@ function PedidosEnLinea({user,onBack,onLogout}){
             {tracking.length>0&&(
               <>
                 <p style={{color:C.muted,fontSize:12,fontWeight:700,letterSpacing:.5,margin:'18px 2px 8px'}}>EN CURSO · EL CLIENTE VE ESTE ESTADO</p>
-                {tracking.map(on=><OnlineTrackingRow key={on.id} on={on}/>)}
-                <p style={{color:'#b0ada5',fontSize:12,marginTop:6}}>Ya aceptados, se manejan como cualquier pedido en “Mis Pedidos”, Cocina y Repartidor. El estado se actualiza solo.</p>
+                {tracking.map(on=><OnlineTrackingRow key={on.id} on={on} user={user}/>)}
+                <p style={{color:'#b0ada5',fontSize:12,marginTop:6}}>Ya aceptados, se manejan como cualquier pedido en “Mis Pedidos”, Cocina y Repartidor. Cuando cocina los marca listos pasan a revisión de calidad aquí.</p>
               </>
             )}
           </>
@@ -2632,6 +2674,16 @@ function MeseroApp({user,onLogout,onSwitchRole}) {
   const [showOnline,setShowOnline]=useState(false);
   const onlineActive=useActiveOnlineOrders();
   const onlinePending=onlineActive.filter(o=>o.status==='pending');
+  const onlineQuality=onlineActive.filter(o=>o.status==='quality_check');
+  const onlineAlert=onlinePending.length+onlineQuality.length;
+  const qualitySeen=React.useRef(null);
+  useEffect(()=>{
+    const ids=onlineQuality.map(o=>o.id);
+    if(qualitySeen.current===null){ qualitySeen.current=new Set(ids); return; }
+    const nuevos=ids.filter(id=>!qualitySeen.current.has(id));
+    ids.forEach(id=>qualitySeen.current.add(id));
+    if(nuevos.length>0) playOnlineOrderSound();
+  },[onlineQuality.map(o=>o.id).join('|')]);
   const onlineSeen=React.useRef(null);
   useEffect(()=>{
     const ids=onlinePending.map(o=>o.id);
@@ -2782,9 +2834,9 @@ function MeseroApp({user,onLogout,onSwitchRole}) {
         right={
           <div style={{display:'flex',gap:6}}>
             {USE_FB&&(
-              <button onClick={()=>setShowOnline(true)} className={onlinePending.length?'pulsered':''} title="Pedidos en línea"
-                style={{padding:'8px 12px',background:onlinePending.length?C.red:'#fff',color:onlinePending.length?'#fff':C.green,border:`1.5px solid ${onlinePending.length?C.red:C.green}`,borderRadius:9,fontSize:14,fontWeight:700,minHeight:40,whiteSpace:'nowrap'}}>
-                🌐{onlinePending.length>0?` ${onlinePending.length}`:''}
+              <button onClick={()=>setShowOnline(true)} className={onlineAlert?'pulsered':''} title="Pedidos en línea"
+                style={{padding:'8px 12px',background:onlineAlert?(onlinePending.length?C.red:C.purple):'#fff',color:onlineAlert?'#fff':C.green,border:`1.5px solid ${onlineAlert?(onlinePending.length?C.red:C.purple):C.green}`,borderRadius:9,fontSize:14,fontWeight:700,minHeight:40,whiteSpace:'nowrap'}}>
+                🌐{onlineAlert>0?` ${onlineAlert}`:''}
               </button>
             )}
             <button onClick={()=>setShowMenuConsulta(true)}
@@ -2805,6 +2857,17 @@ function MeseroApp({user,onLogout,onSwitchRole}) {
               <span style={{display:'block',color:C.muted,fontSize:12.5,fontWeight:500}}>Toca para revisarlo y aceptarlo</span>
             </span>
             <span style={{color:C.red,fontSize:22}}>›</span>
+          </button>
+        )}
+        {onlineQuality.length>0&&(
+          <button onClick={()=>setShowOnline(true)} className="fu pulsered"
+            style={{width:'100%',display:'flex',alignItems:'center',gap:12,background:C.purpleL,border:`2px solid ${C.purple}`,borderRadius:14,padding:'12px 14px',marginBottom:12,textAlign:'left'}}>
+            <span style={{fontSize:26}}>🔍</span>
+            <span style={{flex:1}}>
+              <span style={{display:'block',color:C.purple,fontSize:15}}>{onlineQuality.length===1?'1 pedido':`${onlineQuality.length} pedidos`} en revisión de calidad</span>
+              <span style={{display:'block',color:C.muted,fontSize:12.5,fontWeight:500}}>Cocina ya lo terminó · toca para validarlo</span>
+            </span>
+            <span style={{color:C.purple,fontSize:22}}>›</span>
           </button>
         )}
         {showNew&&(
@@ -2896,7 +2959,12 @@ function MeseroApp({user,onLogout,onSwitchRole}) {
                     {showReady?'✅':'🍽️'}
                   </div>
                   <div style={{flex:1}}>
-                    {showReady&&(
+                    {showReady&&needsQuality(o)&&o.qualityStatus!=='validated'&&(
+                      <div style={{background:C.purple,color:'#fff',borderRadius:8,padding:'4px 10px',fontSize:12,fontWeight:800,marginBottom:6,display:'inline-block',letterSpacing:.3}}>
+                        🔍 Listo en cocina · falta revisión de calidad
+                      </div>
+                    )}
+                    {showReady&&!(needsQuality(o)&&o.qualityStatus!=='validated')&&(
                       <div style={{background:C.green,color:'#fff',borderRadius:8,padding:'4px 10px',fontSize:12,fontWeight:800,marginBottom:6,display:'inline-block',letterSpacing:.3}}>
                         ✅ ¡Pedido listo para {o.saleType==='domicilio'?'enviar':o.saleType==='mostrador'?'entregar':'servir'}!
                       </div>
@@ -5710,7 +5778,7 @@ function RepartidorApp({user,onLogout,onSwitchRole}) {
       setOrders(sorted);
       // Detect orders that just became ready (itemsReady newly true)
       // Orders ready to deliver (itemsReady=true and not yet picked up)
-      const readyNow=sorted.filter(o=>o.itemsReady&&(!o.deliveryStatus||o.deliveryStatus==='pending'));
+      const readyNow=sorted.filter(o=>readyForDelivery(o)&&(!o.deliveryStatus||o.deliveryStatus==='pending'));
       // Orders that were previously ready but are no longer (remove from notified so they can re-notify if ready again later)
       const readyNowIds=new Set(readyNow.map(o=>o.id));
       [...notifiedIds.current].forEach(id=>{ if(!readyNowIds.has(id)) notifiedIds.current.delete(id); });
@@ -6083,7 +6151,12 @@ function RepartidorApp({user,onLogout,onSwitchRole}) {
           )}
 
           {/* Delivery buttons */}
-          {(!selOrder.deliveryStatus||selOrder.deliveryStatus==='pending')&&(
+          {(!selOrder.deliveryStatus||selOrder.deliveryStatus==='pending')&&needsQuality(selOrder)&&selOrder.qualityStatus!=='validated'&&(
+            <div style={{width:'100%',padding:'12px 14px',background:C.purpleL,color:C.purple,border:`1.5px solid ${C.purple}40`,borderRadius:11,fontWeight:700,fontSize:14,textAlign:'center'}}>
+              🔍 Pedido de la app: espera a que el asesor valide la calidad
+            </div>
+          )}
+          {(!selOrder.deliveryStatus||selOrder.deliveryStatus==='pending')&&(!needsQuality(selOrder)||selOrder.qualityStatus==='validated')&&(
             <button onClick={()=>updateDelivery('in_transit',{deliveryStartedAt:FBts()})}
               disabled={busy}
               style={{width:'100%',padding:'14px',background:C.blue,color:'#fff',borderRadius:11,fontWeight:800,fontSize:15,boxShadow:`0 3px 10px ${C.blue}40`}}>
@@ -6168,7 +6241,8 @@ function RepartidorApp({user,onLogout,onSwitchRole}) {
             {activeOrders.map(o=>{
               const ds=SDELIVERY[o.deliveryStatus||'pending']||SDELIVERY.pending;
               const os=SORD[o.status]||SORD.open;
-              const repReady = o.itemsReady && (!o.deliveryStatus||o.deliveryStatus==='pending');
+              const repReady = readyForDelivery(o) && (!o.deliveryStatus||o.deliveryStatus==='pending');
+              const repQC = needsQuality(o) && o.itemsReady && o.qualityStatus!=='validated' && (!o.deliveryStatus||o.deliveryStatus==='pending');
               return (
                 <button key={o.id} onClick={()=>setSelOrder(o)} className="fu"
                   style={{display:'flex',alignItems:'flex-start',background:repReady?'#f0fdf4':C.card,border:repReady?`2px solid ${C.green}`:`2px solid ${ds.dot}40`,borderLeft:`5px solid ${repReady?C.green:ds.dot}`,borderRadius:14,padding:'1rem 1.25rem',textAlign:'left',width:'100%',boxShadow:repReady?`0 2px 12px ${C.green}30`:'0 1px 6px rgba(0,0,0,.05)'}}>
@@ -6176,6 +6250,11 @@ function RepartidorApp({user,onLogout,onSwitchRole}) {
                     {repReady&&(
                       <div style={{background:C.green,color:'#fff',borderRadius:7,padding:'3px 10px',fontSize:12,fontWeight:800,marginBottom:6,display:'inline-block'}}>
                         ✅ Listo para enviar
+                      </div>
+                    )}
+                    {repQC&&(
+                      <div style={{background:C.purpleL,color:C.purple,borderRadius:7,padding:'3px 10px',fontSize:12,fontWeight:800,marginBottom:6,display:'inline-block'}}>
+                        🔍 En revisión de calidad
                       </div>
                     )}
                     <div style={{display:'flex',alignItems:'center',gap:8,marginBottom:5,flexWrap:'wrap'}}>
