@@ -2202,15 +2202,33 @@ function playOnlineOrderSound(){
 }
 
 // Reprecia cada renglón con el MENU de este POS.
+// Personalización que manda la app: elecciones, ingredientes quitados y extras con costo.
+// Tope por extra para que un dato raro no dispare el cobro; el asesor lo ve desglosado antes de aceptar.
+const ONLINE_MAX_EXTRA=50, ONLINE_MAX_EXTRAS=12;
+function cleanOnlineExtras(l){
+  return (Array.isArray(l.extras)?l.extras:[]).slice(0,ONLINE_MAX_EXTRAS)
+    .map(e=>({name:String(e&&e.name||'').trim().slice(0,40), cost:Math.max(0,Math.min(ONLINE_MAX_EXTRA,+(e&&e.cost)||0))}))
+    .filter(e=>e.name);
+}
+function onlineLineNotes(l){
+  const choices=(Array.isArray(l.choices)?l.choices:[]).map(c=>c&&c.value?`${c.label}: ${c.value}`:'').filter(Boolean);
+  const removed=(Array.isArray(l.removed)?l.removed:[]).map(r=>'Sin '+String(r).toLowerCase());
+  return [...choices, ...removed, (l.note||'').trim()].filter(Boolean).join(' · ');
+}
 function resolveOnlineItems(on){
   return (on.items||[]).map(l=>{
     const m=MENU_ITEM_BY_ID[l.itemId];
     const qty=Math.max(1,Math.min(30,parseInt(l.qty,10)||1));
+    const extras=cleanOnlineExtras(l);
+    const extraCost=extras.reduce((s,e)=>s+e.cost,0);
+    const posPrice=m?m.p:(+(l.basePrice??l.price)||0);
+    const clientBase=+(l.basePrice??l.price)||0;
     return {...l, qty, known:!!m,
       posName: m?m.name:(l.itemName||l.title||'Producto'),
-      posPrice: m?m.p:(+l.price||0),
+      posPrice, extrasClean:extras, extraCost, unitPrice:posPrice+extraCost,
+      kitchenNotes: onlineLineNotes(l),
       catName: m?m.catName:'',
-      changed: !m || m.p!==+l.price};
+      changed: !m || m.p!==clientBase};
   });
 }
 
@@ -2243,7 +2261,7 @@ async function acceptOnlineOrder(on, {deliveryCost, ivaApplied}, user){
     const units=lines.reduce((s,l)=>s+l.qty,0);
     if(!units) throw new Error('El pedido no tiene productos.');
     if(units>400) throw new Error('El pedido tiene demasiados productos para aceptarlo de una vez.');
-    const sub=lines.reduce((s,l)=>s+l.posPrice*l.qty,0);
+    const sub=lines.reduce((s,l)=>s+l.unitPrice*l.qty,0);
     const env=isDel?(parseFloat(deliveryCost)||0):0;
     const iva=ivaApplied?Math.round((sub+env)*IVA_RATE*100)/100:0;
     const orderNum=await getNextOrderNumber();
@@ -2279,8 +2297,9 @@ async function acceptOnlineOrder(on, {deliveryCost, ivaApplied}, user){
         batch.set(db.collection('order_items').doc(),{
           orderId:orderRef.id, tableNumber, displayLabel, saleType, orderNumber:orderNum, waiterName:user.name,
           itemId:l.itemId||'', itemName:l.posName, category:l.catName, isLibre:!l.known,
-          basePrice:l.posPrice, extraCost:0, extras:[], price:l.posPrice,
-          notes:(l.note||'').trim(), status:'pending', addedAt:FBts(), sentAt:FBts(),
+          basePrice:l.posPrice, extraCost:l.extraCost,
+          extras:l.extrasClean.map(e=>({name:e.name,qty:'poco',cost:e.cost})), price:l.unitPrice,
+          notes:l.kitchenNotes, status:'pending', addedAt:FBts(), sentAt:FBts(),
         });
       }
     });
@@ -2347,7 +2366,7 @@ const olLbl={display:'block',color:C.muted,fontSize:11,fontWeight:700,letterSpac
 function OnlineOrderCard({on,user}){
   const isDel=on.type==='delivery';
   const lines=resolveOnlineItems(on);
-  const sub=lines.reduce((s,l)=>s+l.posPrice*l.qty,0);
+  const sub=lines.reduce((s,l)=>s+l.unitPrice*l.qty,0);
   const clientSub=+on.subtotal||0;
   const anyChanged=lines.some(l=>l.changed);
   const unknown=lines.filter(l=>!l.known);
@@ -2405,12 +2424,16 @@ function OnlineOrderCard({on,user}){
           <div key={i} style={{display:'flex',justifyContent:'space-between',gap:10,padding:'4px 0',fontSize:14}}>
             <div style={{flex:1,minWidth:0}}>
               <b>{l.qty}×</b> {l.posName.split(' — ')[0]}
-              {l.note&&<div style={{color:'#7a4a00',fontSize:12.5,fontWeight:600}}>↳ {l.note}</div>}
+              {l.kitchenNotes&&<div style={{color:'#7a4a00',fontSize:12.5,fontWeight:600}}>↳ {l.kitchenNotes}</div>}
+              {l.extrasClean.map((e,k)=>(
+                <div key={k} style={{color:C.amber,fontSize:12.5,fontWeight:700}}>+ {e.name} <span style={{fontWeight:600}}>({$f(e.cost)} extra)</span></div>
+              ))}
               {!l.known&&<div style={{color:C.red,fontSize:12}}>⚠ No está en el menú del POS: entra como producto libre a {$f(l.posPrice)}</div>}
             </div>
             <div style={{whiteSpace:'nowrap',textAlign:'right'}}>
               {l.changed&&l.known&&<div style={{color:C.muted,fontSize:11,textDecoration:'line-through'}}>{$f(l.price*l.qty)}</div>}
-              <span style={{fontWeight:700}}>{$f(l.posPrice*l.qty)}</span>
+              <span style={{fontWeight:700}}>{$f(l.unitPrice*l.qty)}</span>
+              {l.extraCost>0&&<div style={{color:C.muted,fontSize:11}}>base {$f(l.posPrice)} + {$f(l.extraCost)}</div>}
             </div>
           </div>
         ))}
