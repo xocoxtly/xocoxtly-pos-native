@@ -26,7 +26,7 @@ service cloud.firestore {
         request.resource.data.keys().hasOnly([
           'code','channel','status','active','type','customer','address','addressRef',
           'scheduledTime','payment','invoice','note','items','subtotal','menuVersion',
-          'clientVersion','createdAt','updatedAt'])
+          'clientVersion','createdAt','updatedAt','location'])
         && request.resource.data.status == 'pending'
         && request.resource.data.active == true
         && request.resource.data.channel == 'app'
@@ -36,6 +36,8 @@ service cloud.firestore {
         && request.resource.data.items.size() <= 40
         && request.resource.data.customer.phone is string
         && request.resource.data.customer.phone.size() == 10
+        && (!('location' in request.resource.data) || request.resource.data.location == null
+            || (request.resource.data.location.lat is number && request.resource.data.location.lng is number))
         && request.resource.data.createdAt == request.time;
       allow list, update: if true;
       allow delete: if false;

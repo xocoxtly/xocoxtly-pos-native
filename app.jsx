@@ -2148,6 +2148,25 @@ const onlineDoc = s => ({id:s.id, ...s.data({serverTimestamps:'estimate'})});
 // antes de salir. Mientras no estén validados, el repartidor no los ve como listos.
 const needsQuality = o => !!o && o.channel==='app';
 const readyForDelivery = o => !!o && !!o.itemsReady && (!needsQuality(o) || o.qualityStatus==='validated');
+// Ubicación del cliente (pin de Google Maps en la app de clientes)
+const validLoc = l => !!l && typeof l.lat==='number' && typeof l.lng==='number' && Math.abs(l.lat)<=90 && Math.abs(l.lng)<=180;
+const mapsRouteUrl = l => `https://www.google.com/maps/dir/?api=1&destination=${l.lat},${l.lng}&travelmode=driving`;
+const mapsPointUrl = l => `https://www.google.com/maps/search/?api=1&query=${l.lat},${l.lng}`;
+function MapsLink({loc,big}){
+  if(!validLoc(loc)) return null;
+  if(big) return (
+    <a href={mapsRouteUrl(loc)} target="_blank" rel="noopener"
+      style={{display:'flex',alignItems:'center',justifyContent:'center',gap:8,width:'100%',padding:'13px',marginTop:10,background:C.blue,color:'#fff',borderRadius:11,fontWeight:800,fontSize:15,textDecoration:'none',boxShadow:`0 3px 10px ${C.blue}40`}}>
+      🗺️ Abrir ruta en Google Maps
+    </a>
+  );
+  return (
+    <a href={mapsPointUrl(loc)} target="_blank" rel="noopener" onClick={e=>e.stopPropagation()}
+      style={{display:'inline-flex',alignItems:'center',gap:4,padding:'3px 10px',borderRadius:20,background:C.blueL,color:C.blue,fontSize:12,fontWeight:700,textDecoration:'none',whiteSpace:'nowrap'}}>
+      🗺️ Ver en mapa{loc.accuracy?` · ±${loc.accuracy} m`:''}
+    </a>
+  );
+}
 
 function useOnlineConfig(){
   const [cfg,setCfg]=useState(ONLINE_DEFAULT_CFG);
@@ -2253,6 +2272,7 @@ async function acceptOnlineOrder(on, {deliveryCost, ivaApplied}, user){
       itemsReady:false, createdAt:FBts(), updatedAt:FBts(),
     };
     if(pay.method==='efectivo'&&+pay.cashAmount>0) orderData.billeteCliente=+pay.cashAmount;
+    if(isDel&&validLoc(on.location)) orderData.clientLocation={lat:on.location.lat,lng:on.location.lng,accuracy:on.location.accuracy??null,source:on.location.source||'pin'};
     batch.set(orderRef,orderData);
     lines.forEach(l=>{
       for(let k=0;k<l.qty;k++){
@@ -2371,6 +2391,9 @@ function OnlineOrderCard({on,user}){
         {cust.phone&&<a href={`tel:${cust.phone}`} style={{marginLeft:10,color:C.blue,fontWeight:600,fontSize:14}}>📞 {cust.phone}</a>}
       </div>
       {isDel&&<div style={{color:C.text,fontSize:14,marginTop:4}}>📍 {on.address}{on.addressRef&&<span style={{color:C.muted}}> ({on.addressRef})</span>}</div>}
+      {isDel&&<div style={{marginTop:6}}>{validLoc(on.location)
+        ? <MapsLink loc={on.location}/>
+        : <span style={{fontSize:12,color:C.muted}}>Sin ubicación en mapa (solo dirección escrita)</span>}</div>}
       {on.scheduledTime&&<div style={{marginTop:6}}><EntregaBadge hora={on.scheduledTime}/></div>}
       <div style={{color:C.muted,fontSize:13,marginTop:6}}>
         {pay.method==='transferencia'?'📲 Paga por transferencia':`💵 Paga en efectivo${+pay.cashAmount>0?` con ${$f(pay.cashAmount)}`:''}`}
@@ -2521,6 +2544,16 @@ function OnlineStorePanel({cfg}){
     setSaving(false);
   };
   const toggleAccepting=()=>saveOnlineConfig({acceptingOrders:!cfg.acceptingOrders}).catch(e=>alert(e.message));
+  const [locBusy,setLocBusy]=useState(false);
+  const saveStoreLocation=()=>{
+    if(!('geolocation' in navigator)){ alert('Este dispositivo no permite obtener la ubicación.'); return; }
+    setLocBusy(true);
+    navigator.geolocation.getCurrentPosition(p=>{
+      const mapCenter={lat:Math.round(p.coords.latitude*1e6)/1e6,lng:Math.round(p.coords.longitude*1e6)/1e6};
+      saveOnlineConfig({mapCenter}).then(()=>alert(`Ubicación guardada (precisión ±${Math.round(p.coords.accuracy)} m).`)).catch(e=>alert(e.message)).finally(()=>setLocBusy(false));
+    },e=>{ alert(e.code===1?'Da permiso de ubicación a esta página e intenta de nuevo.':'No se pudo obtener la ubicación.'); setLocBusy(false); },
+    {enableHighAccuracy:true,timeout:15000,maximumAge:0});
+  };
   const toggleItem=id=>{
     const FV=firebase.firestore.FieldValue;
     saveOnlineConfig({soldOut:soldOut.includes(id)?FV.arrayRemove(id):FV.arrayUnion(id)}).catch(e=>alert(e.message));
@@ -2564,6 +2597,15 @@ function OnlineStorePanel({cfg}){
         <label style={olLbl}>AVISO EN LA APP (opcional)</label>
         <input value={form.notice||''} onChange={e=>set('notice',e.target.value)} placeholder="Ej. Hoy hay tacos de pastor 🌮" maxLength={140}/>
         <button onClick={save} disabled={!dirty||saving} style={{width:'100%',marginTop:12,background:C.green,color:'#fff'}}>{saving?'Guardando…':dirty?'Guardar cambios':'Guardado ✓'}</button>
+      </div>
+
+      <div style={{background:C.card,border:`1px solid ${C.border}`,borderRadius:14,padding:'1rem',marginTop:12}}>
+        <p style={{fontWeight:700,fontSize:15}}>Ubicación del restaurante</p>
+        <p style={{color:C.muted,fontSize:12.5,margin:'4px 0 10px'}}>Centra el mapa de la app de clientes cuando no pueden usar su GPS. Hazlo desde un teléfono que esté en el restaurante.</p>
+        {validLoc(cfg.mapCenter)&&<div style={{marginBottom:8}}><MapsLink loc={cfg.mapCenter}/></div>}
+        <button onClick={saveStoreLocation} disabled={locBusy} style={{width:'100%',background:C.blueL,color:C.blue,border:`1.5px solid ${C.blue}40`}}>
+          {locBusy?'Obteniendo ubicación…':validLoc(cfg.mapCenter)?'📍 Actualizar con la ubicación de este dispositivo':'📍 Guardar la ubicación de este dispositivo'}
+        </button>
       </div>
 
       <div style={{background:C.card,border:`1px solid ${C.border}`,borderRadius:14,padding:'1rem',marginTop:12}}>
@@ -3518,6 +3560,7 @@ function OrderDetail({order,user,onBack,onLogout}) {
             {ord.clientName&&<span style={{color:C.blue,fontSize:13,fontWeight:700}}>👤 {ord.clientName}</span>}
             {ord.comensales>0&&<span style={{color:C.blue,fontSize:13,fontWeight:700}}>👥 {ord.comensales} pers.</span>}
             {ord.clientAddress&&<span style={{color:'#3b82f6',fontSize:13}}>📍 {ord.clientAddress}</span>}
+            <MapsLink loc={ord.clientLocation}/>
             {ord.billeteCliente>0&&(
               <span style={{background:'#ecfdf5',color:'#065f46',borderRadius:20,padding:'3px 10px',fontSize:12,fontWeight:700}}>
                 💵 Billete ${ord.billeteCliente} → cambio ${$n(cambio)}
@@ -6005,6 +6048,7 @@ function RepartidorApp({user,onLogout,onSwitchRole}) {
               <span style={{fontWeight:600}}>{selOrder.clientAddress}</span>
             </div>
           )}
+          <MapsLink loc={selOrder.clientLocation} big/>
           {selOrder.deliveryCost>0&&(
             <div style={{color:C.green,fontSize:13,marginTop:4,fontWeight:700}}>
               🛵 Costo de envío: ${selOrder.deliveryCost}
@@ -6265,6 +6309,7 @@ function RepartidorApp({user,onLogout,onSwitchRole}) {
                     </div>
                     {o.clientName&&<p style={{color:C.blue,fontSize:13,fontWeight:700,marginBottom:3}}>👤 {o.clientName}</p>}
                     {o.clientAddress&&<p style={{color:'#3b82f6',fontSize:13,marginBottom:5}}>📍 {o.clientAddress}</p>}
+                    {validLoc(o.clientLocation)&&<p style={{color:C.blue,fontSize:12,fontWeight:700,marginBottom:5}}>🗺️ Con ubicación en mapa</p>}
                     <NotaPedido orden={o} size="compact"/>
                     {o.billeteCliente>0&&(
                       <div style={{background:'#ecfdf5',border:'1px solid #6ee7b7',borderRadius:8,padding:'5px 10px',marginBottom:5,fontSize:12,fontWeight:700,color:'#065f46'}}>
