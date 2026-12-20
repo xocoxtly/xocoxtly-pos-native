@@ -2179,7 +2179,9 @@ const ONLINE_COL = 'online_orders';
 const ONLINE_CFG_DOC = 'online_store';
 // TEMPORAL PRUEBAS: horario 00:00–23:59. Regresar a opensAt:'08:00', closesAt:'16:00' antes de publicar.
 const ONLINE_DEFAULT_CFG = {acceptingOrders:true, opensAt:'00:00', closesAt:'23:59', whatsapp:'', transferInfo:'', notice:'', soldOut:[],
-  bankName:'', clabe:'', bankHolder:'', accountEndings:'', payWindowMin:15};
+  bankName:'', clabe:'', bankHolder:'', accountEndings:'', payWindowMin:15, thanksMessage:''};
+// Mensaje de agradecimiento por WhatsApp al terminar un pedido. {nombre} y {pedido} se reemplazan.
+const THANKS_DEFAULT='¡Hola {nombre}! 🌱 Muchas gracias por tu preferencia en Xocoxtly. Te deseamos un bonito día y que disfrutes mucho tu pedido {pedido}. ¡Esperamos verte pronto!';
 const ONLINE_PAY_WINDOW_DEFAULT = 15;   // minutos para pagar / para volver a verificar un pago pendiente
 let ONLINE_SPECIAL_CFG = null;          // última config conocida (la usa payWindowMs)
 const ONLINE_HIDDEN_CATS = ['plasticos','producto_libre'];   // el cliente no los ve
@@ -2496,7 +2498,7 @@ async function confirmOnlinePayment(on, user){
     if(on.status==='delivered'){
       const its=(await db.collection('order_items').where('orderId','==',on.orderId).get()).docs.map(normDoc);
       await closePrepaidOrder(on.orderId,its);
-      await db.collection(ONLINE_COL).doc(on.id).update({active:false,updatedAt:FBts()});
+      await db.collection(ONLINE_COL).doc(on.id).update({thanksPending:true,updatedAt:FBts()});
     }
     return;
   }
@@ -2677,7 +2679,12 @@ function OnlineOrderSync(){
         // Entregado con transferencia aún sin confirmar: sigue activo (en la lista del asesor)
         // hasta que se confirme el pago.
         const payOpen=['pending','not_reflected','review'].includes(payRef.current[on.id]);
-        if(next==='cancelled'||(next==='delivered'&&!payOpen)) upd.active=false;
+        if(next==='cancelled') upd.active=false;
+        else if(next==='delivered'&&!payOpen){
+          // Completado (entregado y pagado): se queda en la lista del asesor para enviar el
+          // agradecimiento por WhatsApp. Si la transferencia no llegó, sale sin agradecimiento.
+          if(payRef.current[on.id]==='unpaid') upd.active=false; else upd.thanksPending=true;
+        }
         db.collection(ONLINE_COL).doc(on.id).update(upd).catch(e=>console.warn('[Xocoxtly] sync en línea:',e.message));
       };
       unsubs.push(db.collection('orders').doc(on.orderId).onSnapshot(s=>{
@@ -3194,6 +3201,49 @@ function OnlineOrderCard({on,user}){
   );
 }
 
+// ── Agradecimiento por WhatsApp ──
+function thanksText(on,cfg){
+  const first=String((on.customer||{}).name||'').trim().split(/\s+/)[0]||'';
+  return String((cfg&&cfg.thanksMessage)||THANKS_DEFAULT)
+    .replace(/\{nombre\}/gi,first).replace(/\{pedido\}/gi,on.code||'')
+    .replace(/¡Hola\s+!/,'¡Hola!').replace(/\s{2,}/g,' ').trim();
+}
+function waUrl(phone,text){
+  let d=String(phone||'').replace(/\D/g,'');
+  if(d.length===10) d='52'+d;            // número mexicano a 10 dígitos
+  return d.length>=11?`https://wa.me/${d}?text=${encodeURIComponent(text)}`:'';
+}
+async function markThanked(on,user,via){
+  await db.collection(ONLINE_COL).doc(on.id).update({thanked:true,thanksPending:false,thankedVia:via,thankedBy:user.name,thankedAt:FBts(),active:false,updatedAt:FBts()});
+}
+function ThanksRow({on,user,cfg}){
+  const [busy,setBusy]=useState(false);
+  const cust=on.customer||{};
+  const url=waUrl(cust.phone,thanksText(on,cfg));
+  const done=async via=>{ if(busy) return; setBusy(true); try{ await markThanked(on,user,via); }catch(e){ alert(e.message); setBusy(false); } };
+  return (
+    <div style={{background:'#fff',border:`1.5px solid ${C.green}55`,borderRadius:12,padding:'10px 12px',marginBottom:8}}>
+      <div style={{display:'flex',alignItems:'center',gap:8,flexWrap:'wrap'}}>
+        <b>✅ {on.code}</b>
+        {on.orderNumber&&<span style={{fontSize:11,color:'#b0ada5',fontWeight:600}}>#{on.orderNumber}</span>}
+        <Badge txt="Entregado y pagado" color={C.green} bg={C.greenL}/>
+        <span style={{marginLeft:'auto',fontWeight:800}}>{$f(on.finalTotal||0)}</span>
+      </div>
+      <div style={{color:C.muted,fontSize:12.5,marginTop:3}}>👤 {cust.name} · 📞 {cust.phone||'sin teléfono'}</div>
+      <div style={{background:'#f6f8f2',borderRadius:8,padding:'7px 9px',fontSize:12.5,color:C.text,marginTop:6,lineHeight:1.35}}>{thanksText(on,cfg)}</div>
+      <div style={{display:'flex',gap:8,marginTop:8}}>
+        {url&&(
+          <a href={url} target="_blank" rel="noopener" onClick={()=>{ setTimeout(()=>done('whatsapp'),300); }}
+            style={{flex:2,display:'flex',alignItems:'center',justifyContent:'center',gap:6,minHeight:44,borderRadius:10,background:'#25D366',color:'#fff',fontWeight:800,fontSize:14,textDecoration:'none'}}>
+            💬 Enviar mensaje
+          </a>
+        )}
+        <button disabled={busy} onClick={()=>done('omitido')} style={{flex:1,background:C.grayL,color:C.muted,minHeight:44}}>{url?'Omitir':'Quitar de la lista'}</button>
+      </div>
+    </div>
+  );
+}
+
 function OnlineTrackingRow({on,user}){
   const st=ONLINE_ST[on.status]||ONLINE_ST.accepted;
   const [busy,setBusy]=useState(false);
@@ -3288,6 +3338,7 @@ function OnlineStorePanel({cfg}){
       await saveOnlineConfig({opensAt:form.opensAt,closesAt:form.closesAt,whatsapp:(form.whatsapp||'').trim(),
         transferInfo:(form.transferInfo||'').trim(),notice:(form.notice||'').trim(),special,
         bankName:(form.bankName||'').trim(),clabe,bankHolder:(form.bankHolder||'').trim(),accountEndings:String(form.accountEndings||'').trim(),
+        thanksMessage:String(form.thanksMessage||'').trim().slice(0,500),
         payWindowMin:Math.max(1,Math.min(180,parseInt(form.payWindowMin,10)||ONLINE_PAY_WINDOW_DEFAULT))});
       setDirty(false);
     }catch(e){ alert('No se pudo guardar: '+e.message); }
@@ -3342,6 +3393,8 @@ function OnlineStorePanel({cfg}){
         </div>
         <label style={olLbl}>WHATSAPP DEL RESTAURANTE (10 dígitos)</label>
         <input value={form.whatsapp||''} onChange={e=>set('whatsapp',e.target.value)} placeholder="Ej. 7771234567" inputMode="tel"/>
+        <label style={olLbl}>MENSAJE DE AGRADECIMIENTO POR WHATSAPP · {'{nombre}'} y {'{pedido}'} se reemplazan</label>
+        <textarea rows={3} value={form.thanksMessage||''} onChange={e=>set('thanksMessage',e.target.value)} placeholder={THANKS_DEFAULT} maxLength={500}/>
         <p style={{fontWeight:700,fontSize:13.5,marginTop:14}}>💸 Datos para transferencia</p>
         <p style={{color:C.muted,fontSize:12,margin:'2px 0 0'}}>El cliente los ve con botón de copiar después de que aceptas su pedido. Concepto: “Pago de” + código del pedido.</p>
         <div style={{display:'grid',gridTemplateColumns:'repeat(auto-fit,minmax(180px,1fr))',gap:10}}>
@@ -3441,6 +3494,7 @@ function PedidosEnLinea({user,onBack,onLogout}){
   const payWaiting=active.filter(o=>(o.status==='awaiting_payment'&&o.payStatus!=='review')||(o.status==='accepting'&&o.payStatus));
   const payPending=active.filter(o=>o.orderId&&(o.payStatus==='pending'||o.payStatus==='not_reflected'));
   const tracking=active.filter(o=>!['pending','accepting','quality_check','awaiting_payment','delivered'].includes(o.status)).reverse();
+  const thanks=active.filter(o=>o.status==='delivered'&&o.thanksPending&&!o.thanked);
   const attention=pending.length+quality.length+payReview.length;
   return (
     <div style={{display:'flex',flexDirection:'column',minHeight:'100%',background:C.bg}}>
@@ -3480,13 +3534,19 @@ function PedidosEnLinea({user,onBack,onLogout}){
                 {quality.map(on=><OnlineTrackingRow key={on.id} on={on} user={user}/>)}
               </>
             )}
-            {pending.length===0 ? ((quality.length+payReview.length+payPending.length+payWaiting.length)>0 ? null :
+            {pending.length===0 ? ((quality.length+payReview.length+payPending.length+payWaiting.length+thanks.length)>0 ? null :
               <div style={{textAlign:'center',padding:'2.5rem 1rem'}}>
                 <div style={{fontSize:48,marginBottom:10}}>🌐</div>
                 <p style={{color:C.muted,fontSize:16,fontWeight:600}}>Sin pedidos nuevos de la app</p>
                 <p style={{color:'#c0bdb5',fontSize:13,marginTop:6}}>Cuando llegue uno sonará un aviso aquí y en “Mis Pedidos”.</p>
               </div>
             ) : pending.map(on=><OnlineOrderCard key={on.id} on={on} user={user}/>)}
+            {thanks.length>0&&(
+              <>
+                <p style={{color:C.green,fontSize:12,fontWeight:800,letterSpacing:.5,margin:'18px 2px 8px'}}>💬 COMPLETADOS · ENVIAR AGRADECIMIENTO ({thanks.length})</p>
+                {thanks.map(on=><ThanksRow key={on.id} on={on} user={user} cfg={cfg}/>)}
+              </>
+            )}
             {payWaiting.length>0&&(
               <>
                 <p style={{color:C.muted,fontSize:12,fontWeight:700,letterSpacing:.5,margin:'18px 2px 8px'}}>⏳ ESPERANDO TRANSFERENCIA DEL CLIENTE ({payWaiting.length})</p>
@@ -3542,6 +3602,7 @@ function MeseroApp({user,onLogout,onSwitchRole}) {
   const onlinePayDue=onlineActive.filter(o=>o.orderId&&((o.payStatus==='pending'&&(+o.payPendingUntil||0)<=meseroNow)
     ||(o.status==='delivered'&&['pending','not_reflected'].includes(o.payStatus))));
   const onlineAlert=onlinePending.length+onlineQuality.length+onlinePay.length+onlinePayDue.length;
+  const onlineThanks=onlineActive.filter(o=>o.status==='delivered'&&o.thanksPending&&!o.thanked);
   const paySeen=React.useRef(null);
   useEffect(()=>{
     const ids=[...onlinePay.map(o=>o.id+':'+(o.proofCount||1)),...onlinePayDue.map(o=>o.id+':due')];
@@ -3731,6 +3792,19 @@ function MeseroApp({user,onLogout,onSwitchRole}) {
               <span style={{display:'block',color:C.muted,fontSize:12.5,fontWeight:500}}>Toca para revisarlo y aceptarlo</span>
             </span>
             <span style={{color:C.red,fontSize:22}}>›</span>
+          </button>
+        )}
+        {onlineThanks.length>0&&(
+          <button onClick={()=>setShowOnline(true)}
+            style={{width:'100%',display:'flex',alignItems:'center',gap:12,background:C.greenL,border:`1.5px solid ${C.green}66`,borderRadius:14,padding:'10px 14px',marginBottom:12,textAlign:'left'}}>
+            <span style={{fontSize:24}}>💬</span>
+            <span style={{flex:1}}>
+              <span style={{display:'block',color:C.green,fontSize:14.5,fontWeight:800}}>
+                {onlineThanks.length===1?'1 pedido completado':`${onlineThanks.length} pedidos completados`} · enviar agradecimiento
+              </span>
+              <span style={{display:'block',color:C.muted,fontSize:12.5,fontWeight:500}}>Entregados y pagados · toca para mandar el mensaje por WhatsApp</span>
+            </span>
+            <span style={{color:C.green,fontSize:22}}>›</span>
           </button>
         )}
         {(onlinePay.length+onlinePayDue.length)>0&&(
