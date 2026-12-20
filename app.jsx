@@ -2181,6 +2181,98 @@ function useOnlineConfig(){
   },[]);
   return cfg;
 }
+// ── Imagen publicitaria de la app de clientes ──
+// Firebase Storage pide plan Blaze, así que la imagen se comprime aquí y se guarda como texto
+// (data URL) en su propio documento config/online_banner (límite de Firestore: 1 MB por documento).
+const ONLINE_BANNER_DOC='online_banner';
+const BANNER_MAX_CHARS=450000;   // ≈ 330 KB de imagen
+function useOnlineBanner(){
+  const [b,setB]=useState(null);
+  useEffect(()=>{
+    if(!USE_FB||!db) return;
+    const u=db.collection('config').doc(ONLINE_BANNER_DOC).onSnapshot(s=>setB(s.exists?s.data():null),e=>console.warn('[Xocoxtly] banner:',e.message));
+    return ()=>{ try{u();}catch(e){} };
+  },[]);
+  return b;
+}
+function saveOnlineBanner(patch){
+  return db.collection('config').doc(ONLINE_BANNER_DOC).set({...patch,updatedAt:FBts()},{merge:true});
+}
+async function compressBannerImage(file){
+  if(!file||!/^image\//.test(file.type)) throw new Error('Elige un archivo de imagen (JPG, PNG o WebP).');
+  if(file.size>15*1024*1024) throw new Error('La imagen pesa más de 15 MB. Usa una más ligera.');
+  const url=URL.createObjectURL(file);
+  try{
+    const img=await new Promise((res,rej)=>{ const i=new Image(); i.onload=()=>res(i); i.onerror=()=>rej(new Error('No se pudo leer la imagen.')); i.src=url; });
+    for(const maxW of [1080,900,720,560]){
+      const sc=Math.min(1,maxW/img.naturalWidth);
+      const w=Math.round(img.naturalWidth*sc), h=Math.round(img.naturalHeight*sc);
+      const cv=document.createElement('canvas'); cv.width=w; cv.height=h;
+      const cx=cv.getContext('2d'); cx.fillStyle='#fff'; cx.fillRect(0,0,w,h); cx.drawImage(img,0,0,w,h);
+      for(const q of [0.82,0.72,0.62,0.52]){
+        let d=cv.toDataURL('image/webp',q);
+        if(!d.startsWith('data:image/webp')) d=cv.toDataURL('image/jpeg',q);   // Safari no genera WebP
+        if(d.length<=BANNER_MAX_CHARS) return {image:d,width:w,height:h};
+      }
+    }
+    throw new Error('No se pudo comprimir lo suficiente. Prueba con una imagen más sencilla o recortada.');
+  } finally { URL.revokeObjectURL(url); }
+}
+function BannerEditor(){
+  const banner=useOnlineBanner();
+  const [draft,setDraft]=useState(null);
+  const [alt,setAlt]=useState('');
+  const [busy,setBusy]=useState(false);
+  const fileRef=useRef(null);
+  const pick=async e=>{
+    const f=e.target.files&&e.target.files[0]; e.target.value='';
+    if(!f) return;
+    setBusy(true);
+    try{ const r=await compressBannerImage(f); setDraft(r); setAlt(banner?.alt||''); }
+    catch(err){ alert(err.message); }
+    setBusy(false);
+  };
+  const publish=async()=>{
+    setBusy(true);
+    try{ await saveOnlineBanner({image:draft.image,width:draft.width,height:draft.height,alt:alt.trim().slice(0,120),active:true}); setDraft(null); }
+    catch(err){ alert('No se pudo publicar: '+err.message); }
+    setBusy(false);
+  };
+  const has=!!(banner&&banner.image);
+  const live=has&&banner.active;
+  const shown=draft||(has?banner:null);
+  return (
+    <div style={{marginTop:16,padding:'12px',borderRadius:12,background:'#fbfaf4',border:`1.5px dashed ${C.blue}55`}}>
+      <span style={{fontWeight:800,fontSize:13,letterSpacing:.5,color:C.blue}}>🖼️ IMAGEN PUBLICITARIA</span>
+      <p style={{color:C.muted,fontSize:12,margin:'4px 0 0'}}>Se ve en la app debajo del aviso. Se guarda al tocar “Publicar”; no necesita “Guardar cambios”.</p>
+      <div style={{marginTop:8,padding:'7px 10px',borderRadius:9,fontSize:12.5,fontWeight:700,background:draft?C.amberL:live?C.greenL:C.grayL,color:draft?C.amber:live?C.green:C.muted}}>
+        {draft?'🟡 Vista previa: todavía no se publica':live?'🟢 En la app ahora':has?'⚪ Guardada pero oculta':'⚪ Sin imagen en la app'}
+      </div>
+      {shown&&<img src={shown.image} alt={alt||banner?.alt||'Anuncio'} style={{display:'block',width:'100%',maxHeight:360,objectFit:'contain',borderRadius:12,marginTop:10,background:'#fff',border:`1px solid ${C.border}`,opacity:!draft&&has&&!live?.5:1}}/>}
+      {draft&&<p style={{color:C.muted,fontSize:11.5,marginTop:4}}>{draft.width}×{draft.height}px · {Math.round(draft.image.length*0.75/1024)} KB</p>}
+      <input ref={fileRef} type="file" accept="image/*" onChange={pick} style={{display:'none'}}/>
+      {draft?(
+        <>
+          <label style={olLbl}>DESCRIPCIÓN BREVE (para lectores de pantalla, opcional)</label>
+          <input value={alt} onChange={e=>setAlt(e.target.value)} placeholder="Ej. Promoción: 2 jugos por $60" maxLength={120}/>
+          <div style={{display:'flex',gap:8,marginTop:10}}>
+            <button onClick={publish} disabled={busy} style={{flex:2,background:C.green,color:'#fff'}}>{busy?'Publicando…':'✓ Publicar en la app'}</button>
+            <button onClick={()=>setDraft(null)} disabled={busy} style={{flex:1,background:C.grayL,color:C.muted}}>Cancelar</button>
+          </div>
+        </>
+      ):(
+        <div style={{display:'flex',gap:8,marginTop:10,flexWrap:'wrap'}}>
+          <button onClick={()=>fileRef.current&&fileRef.current.click()} disabled={busy} style={{flex:'2 1 160px',background:C.blueL,color:C.blue,border:`1.5px solid ${C.blue}40`}}>
+            {busy?'Preparando imagen…':has?'📷 Cambiar imagen':'📷 Subir imagen'}
+          </button>
+          {has&&<button onClick={()=>saveOnlineBanner({active:!banner.active}).catch(e=>alert(e.message))} style={{flex:'1 1 90px',background:C.grayL,color:C.text||'#333'}}>{banner.active?'Ocultar':'Mostrar'}</button>}
+          {has&&<button onClick={()=>{ if(confirm('¿Quitar la imagen de la app?')) db.collection('config').doc(ONLINE_BANNER_DOC).delete().catch(e=>alert(e.message)); }} style={{flex:'1 1 90px',background:C.redL,color:C.red}}>Quitar</button>}
+        </div>
+      )}
+    </div>
+  );
+}
+
 function saveOnlineConfig(patch){
   return db.collection('config').doc(ONLINE_CFG_DOC).set({...patch,updatedAt:FBts()},{merge:true});
 }
@@ -2662,11 +2754,13 @@ function OnlineStorePanel({cfg}){
         <label style={olLbl}>AVISO EN LA APP (opcional)</label>
         <input value={form.notice||''} onChange={e=>set('notice',e.target.value)} placeholder="Ej. Hoy hay tacos de pastor 🌮" maxLength={140}/>
 
+        <BannerEditor/>
+
         <div style={{marginTop:16,padding:'12px',borderRadius:12,background:'#fbfaf4',border:`1.5px dashed ${C.green}66`}}>
           <div style={{display:'flex',alignItems:'center',justifyContent:'space-between',gap:8}}>
             <span style={{fontWeight:800,fontSize:13,letterSpacing:.5,color:C.green}}>⭐ PLATILLO ESPECIAL</span>
             <label style={{display:'flex',alignItems:'center',gap:6,fontSize:13,fontWeight:700,color:form.spActive?C.green:C.muted}}>
-              <input type="checkbox" checked={!!form.spActive} onChange={e=>set('spActive',e.target.checked)} style={{width:20,height:20}}/>
+              <input type="checkbox" checked={!!form.spActive} onChange={e=>set('spActive',e.target.checked)} style={{width:22,height:22,minHeight:0,padding:0,margin:0,flex:'none',accentColor:C.green,appearance:'auto',WebkitAppearance:'checkbox',border:'none',borderRadius:4,boxShadow:'none'}}/>
               {form.spActive?'Visible en la app':'Oculto'}
             </label>
           </div>
