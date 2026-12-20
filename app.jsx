@@ -440,6 +440,12 @@ const normDoc=d=>({id:d.id,...(d.data?d.data():d)});
 const GROUP_COLORS=['#2563eb','#c2410c','#7c3aed','#0f766e','#be185d','#4d7c0f','#b45309','#0e7490'];
 const groupColor=i=>GROUP_COLORS[(+i||0)%GROUP_COLORS.length];
 const hasPersonGroups=items=>(items||[]).some(i=>i&&i.groupName);
+// Nombres de los pedidos (personas) de un pedido en línea, en orden, a partir de sus productos.
+function onlineGroupNames(on){
+  const seen=new Map();
+  (on.items||[]).forEach(l=>{ if(l&&l.groupName&&!seen.has(l.groupName)) seen.set(l.groupName,+l.groupIdx||0); });
+  return [...seen.entries()].sort((a,b)=>a[1]-b[1]).map(e=>String(e[0]).slice(0,40));
+}
 function sortByPerson(items){
   if(!hasPersonGroups(items)) return items;
   return items.map((it,i)=>[it,i]).sort((a,b)=>((a[0].groupIdx??99)-(b[0].groupIdx??99))||a[1]-b[1]).map(x=>x[0]);
@@ -2496,6 +2502,29 @@ async function confirmOnlinePayment(on, user){
   }
   await sendPaidOnlineToKitchen(on,user,patch);
 }
+// Botón "Pago confirmado" que se puede usar desde cualquier pantalla con el id del pedido en línea.
+function ConfirmPaymentButton({onlineId, user, small}){
+  const [busy,setBusy]=useState(false);
+  if(!onlineId) return null;
+  const go=async()=>{
+    if(busy) return;
+    if(!window.confirm('¿Ya viste la transferencia en la cuenta? Se marcará el pedido como PAGADO y se le avisará al cliente.')) return;
+    setBusy(true);
+    try{
+      const s=await db.collection(ONLINE_COL).doc(onlineId).get();
+      if(!s.exists) throw new Error('No se encontró el pedido en línea.');
+      await confirmOnlinePayment({id:s.id,...s.data()},user);
+    }catch(e){ alert('No se pudo confirmar: '+e.message); }
+    setBusy(false);
+  };
+  return (
+    <button onClick={go} disabled={busy}
+      style={{flex:'0 0 auto',padding:small?'6px 12px':'10px 14px',minHeight:small?36:44,background:C.green,color:'#fff',borderRadius:10,fontWeight:800,fontSize:small?13:14,whiteSpace:'nowrap'}}>
+      {busy?'Confirmando…':'✓ Pago confirmado'}
+    </button>
+  );
+}
+
 // Comprobante válido (cuenta, hora, monto…) pero el dinero aún no aparece: pasa a cocina y
 // se queda en la lista del asesor hasta que confirme que ya cayó.
 async function notReflectedOnlinePayment(on, user){
@@ -2572,7 +2601,7 @@ async function createOnlineKitchenOrder(on, {deliveryCost, ivaApplied}, user, on
         :'Paga en efectivo',
       on.invoice?'Requiere factura':'',
       on.scheduledTime?'Lo pidió para las '+on.scheduledTime:'',
-      Array.isArray(on.groups)&&on.groups.length>1?`${on.groups.length} pedidos: ${on.groups.join(', ')}`:'',
+      onlineGroupNames(on).length>1?`${onlineGroupNames(on).length} pedidos: ${onlineGroupNames(on).join(', ')}`:'',
       on.note||'',
     ].filter(Boolean).join(' · ');
     const orderRef=db.collection('orders').doc();
@@ -2586,7 +2615,7 @@ async function createOnlineKitchenOrder(on, {deliveryCost, ivaApplied}, user, on
       ivaApplied:!!ivaApplied, iva,
       channel:'app', onlineOrderId:on.id, onlineCode:on.code, clientPhone:cust.phone||'',
       onlinePayMethod:pay.method||'efectivo',
-      ...(Array.isArray(on.groups)&&on.groups.length>1?{personGroups:on.groups.map(g=>String(g).slice(0,40))}:{}),
+      ...(onlineGroupNames(on).length>1?{personGroups:onlineGroupNames(on)}:{}),
       ...(pay.method==='transferencia'?{transferStatus:onPatch.payStatus||'pending'}:{}),
       ...(pay.method==='transferencia'&&onPatch.payStatus==='confirmed'?PREPAID_PATCH():{}),
       itemsReady:false, createdAt:FBts(), updatedAt:FBts(),
@@ -3195,6 +3224,7 @@ function OnlineTrackingRow({on,user}){
             {on.payStatus==='confirmed'&&<Badge txt="💸 Transferencia confirmada" color={C.green} bg={C.greenL}/>}
             {on.payStatus==='pending'&&<Badge txt="🕓 Pago pendiente" color={C.amber} bg={C.amberL}/>}
             {on.payStatus==='not_reflected'&&<Badge txt="🧾 Pago aún no reflejado" color={C.blue} bg={C.blueL}/>}
+            {['pending','not_reflected'].includes(on.payStatus)&&<ConfirmPaymentButton onlineId={on.id} user={user} small/>}
             {on.payStatus==='unpaid'&&<Badge txt="⚠️ Depósito no llegó · cobrar" color={C.red} bg={C.redL}/>}
             {on.scheduledTime&&<span style={{fontSize:12,color:'#7a4a00',fontWeight:700}}>⏰ Pidió para las {on.scheduledTime}</span>}
           </div>
@@ -4653,8 +4683,11 @@ function OrderDetail({order,user,onBack,onLogout}) {
             </div>
           )}
           {!ord.prepaid&&['pending','not_reflected'].includes(ord.transferStatus)&&(
-            <div style={{background:C.blueL,borderRadius:10,padding:'8px 12px',color:C.blue,fontWeight:700,fontSize:13}}>
-              🧾 Transferencia de la app {ord.transferStatus==='not_reflected'?'aún no reflejada':'pendiente de verificar'}: confírmala en “Pedidos en línea” en cuanto caiga.
+            <div style={{display:'flex',alignItems:'center',gap:10,flexWrap:'wrap',background:C.blueL,borderRadius:10,padding:'8px 12px'}}>
+              <span style={{flex:'1 1 200px',color:C.blue,fontWeight:700,fontSize:13}}>
+                🧾 Transferencia de la app {ord.transferStatus==='not_reflected'?'aún no reflejada':'pendiente de verificar'}. Cuando ya aparezca en la cuenta, confírmala aquí.
+              </span>
+              <ConfirmPaymentButton onlineId={ord.onlineOrderId} user={user}/>
             </div>
           )}
           {/* Payment method selector — only shown when closing */}
@@ -5286,6 +5319,12 @@ function CocinaApp({user,onLogout,onSwitchRole}) {
 
   useEffect(()=>{const t=setInterval(()=>setTick(v=>v+1),30000);return()=>clearInterval(t);},[]);
 
+  // "Listo" pide confirmación: un toque accidental no debe sacar el producto de la pantalla.
+  const [confirmDone,setConfirmDone]=useState(null);   // {item, ids}
+  const requestAdvance=(item, allIds=[])=>{
+    if(item.status==='in_progress'){ setConfirmDone({item, ids:allIds}); return; }
+    advance(item, allIds);
+  };
   const advance=async(item, allIds=[])=>{
     const s=SITEM[item.status];
     if(!s?.next||busy[item.id]) return;
@@ -5461,11 +5500,30 @@ function CocinaApp({user,onLogout,onSwitchRole}) {
     <div style={{display:'flex',flexDirection:'column',minHeight:'100%',overflow:'visible',background:C.bg}}>
       <TopBar user={user} onLogout={onLogout} onSwitchRole={onSwitchRole} title="Pantalla de Cocina"/>
       <ModeBanner/>
+      {confirmDone&&(
+        <div role="dialog" aria-modal="true" aria-labelledby="cd-t" onClick={()=>setConfirmDone(null)}
+          style={{position:'fixed',inset:0,zIndex:300,background:'rgba(0,0,0,.5)',display:'flex',alignItems:'center',justifyContent:'center',padding:16}}>
+          <div onClick={e=>e.stopPropagation()} style={{background:'#fff',borderRadius:16,padding:'20px 18px',width:'100%',maxWidth:420,boxShadow:'0 10px 40px rgba(0,0,0,.25)'}}>
+            <p id="cd-t" style={{fontSize:18,fontWeight:800,color:C.text,textAlign:'center'}}>¿Estás seguro de que el producto está listo?</p>
+            <p style={{fontSize:15,color:C.muted,textAlign:'center',marginTop:8,lineHeight:1.35}}>
+              {(confirmDone.item.itemName||'').split(' — ')[0]}
+              {confirmDone.item.groupName?` · 👤 ${confirmDone.item.groupName}`:''}
+              {confirmDone.item.displayLabel?<><br/>{confirmDone.item.displayLabel}</>:null}
+            </p>
+            <div style={{display:'flex',gap:10,marginTop:18}}>
+              <button autoFocus onClick={()=>{ const c=confirmDone; setConfirmDone(null); advance(c.item,c.ids); }}
+                style={{flex:1,padding:'14px',background:C.green,color:'#fff',borderRadius:11,fontWeight:800,fontSize:16,minHeight:52}}>Confirmar</button>
+              <button onClick={()=>setConfirmDone(null)}
+                style={{flex:1,padding:'14px',background:C.grayL,color:C.text,borderRadius:11,fontWeight:800,fontSize:16,minHeight:52}}>Cancelar</button>
+            </div>
+          </div>
+        </div>
+      )}
       {detailLive&&(
         <ItemDetailModal
           item={detailLive}
           onClose={()=>setDetailItem(null)}
-          onAdvance={advance}
+          onAdvance={requestAdvance}
           busy={!!busy[detailLive.id]}
         />
       )}
@@ -5685,7 +5743,7 @@ function CocinaApp({user,onLogout,onSwitchRole}) {
                           )}
                         </div>
                         {s.btn&&(
-                          <button onClick={e=>{e.stopPropagation(); advance(it,[it.id]);}} disabled={!!busy[it.id]}
+                          <button onClick={e=>{e.stopPropagation(); requestAdvance(it,[it.id]);}} disabled={!!busy[it.id]}
                             style={{flexShrink:0,padding:'11px 15px',background:isPend?C.red:C.green,color:'#fff',borderRadius:10,fontWeight:800,fontSize:14,minWidth:80,opacity:busy[it.id]?.5:1,boxShadow:isPend?`0 3px 10px ${C.red}35`:`0 3px 10px ${C.green}35`}}>
                             {busy[it.id]?'…':s.btn}
                           </button>
