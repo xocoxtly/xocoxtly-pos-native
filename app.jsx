@@ -2126,7 +2126,7 @@ const ONLINE_COL = 'online_orders';
 const ONLINE_CFG_DOC = 'online_store';
 // TEMPORAL PRUEBAS: horario 00:00–23:59. Regresar a opensAt:'08:00', closesAt:'16:00' antes de publicar.
 const ONLINE_DEFAULT_CFG = {acceptingOrders:true, opensAt:'00:00', closesAt:'23:59', whatsapp:'', transferInfo:'', notice:'', soldOut:[],
-  bankName:'', clabe:'', bankHolder:'', payWindowMin:15};
+  bankName:'', clabe:'', bankHolder:'', accountEndings:'', payWindowMin:15};
 const ONLINE_PAY_WINDOW_DEFAULT = 15;   // minutos para pagar / para volver a verificar un pago pendiente
 let ONLINE_SPECIAL_CFG = null;          // última config conocida (la usa payWindowMs)
 const ONLINE_HIDDEN_CATS = ['plasticos','producto_libre'];   // el cliente no los ve
@@ -2427,14 +2427,60 @@ async function sendPaidOnlineToKitchen(on, user, payPatch){
     throw e;
   }
 }
+// Pago confirmado: la orden del POS queda PAGADA (no se vuelve a cobrar) pero sigue en
+// "Mis Pedidos" hasta que se entrega; al entregarse se cierra sola (ver closePrepaidOrder).
+const PREPAID_PATCH=()=>({prepaid:true, paymentMethod:'transferencia', transferStatus:'confirmed', prepaidAt:FBts()});
 async function confirmOnlinePayment(on, user){
   const patch={payStatus:'confirmed', payConfirmedBy:user.name, payConfirmedAt:FBts()};
-  if(on.orderId){   // ya estaba en cocina con pago pendiente
+  if(on.orderId){   // ya estaba en cocina (pago pendiente o aún no reflejado)
     await db.collection(ONLINE_COL).doc(on.id).update({...patch,updatedAt:FBts()});
-    await db.collection('orders').doc(on.orderId).update({transferStatus:'confirmed',updatedAt:FBts()}).catch(()=>{});
+    const ref=db.collection('orders').doc(on.orderId);
+    const snap=await ref.get();
+    const note=String((snap.exists&&snap.data().orderNote)||'').replace(/Transferencia (PENDIENTE de verificar|AÚN NO REFLEJADA)/,'Transferencia CONFIRMADA');
+    await ref.update({...PREPAID_PATCH(), orderNote:note, updatedAt:FBts()});
     return;
   }
   await sendPaidOnlineToKitchen(on,user,patch);
+}
+// Comprobante válido (cuenta, hora, monto…) pero el dinero aún no aparece: pasa a cocina y
+// se queda en la lista del asesor hasta que confirme que ya cayó.
+async function notReflectedOnlinePayment(on, user){
+  await sendPaidOnlineToKitchen(on,user,{payStatus:'not_reflected', payNotReflectedBy:user.name, payNotReflectedAt:FBts()});
+}
+// Al entregarse, una orden ya pagada se cierra sola (con sus puntos de cliente frecuente).
+// Transacción: si varios dispositivos lo intentan, solo uno la cierra.
+async function closePrepaidOrder(orderId, items){
+  const ref=db.collection('orders').doc(orderId);
+  let won=false, data=null, total=0;
+  await db.runTransaction(async tx=>{
+    const s=await tx.get(ref);
+    if(!s.exists) return;
+    data=s.data();
+    if(data.status==='closed'||data.status==='cancelled'||!data.prepaid) return;
+    const active=items.filter(i=>i.status!=='cancelled');
+    total=active.reduce((a,i)=>a+(i.price||0),0);
+    const iva=data.ivaApplied?Math.round((total+(data.deliveryCost||0))*IVA_RATE*100)/100:0;
+    tx.update(ref,{status:'closed',total,paymentMethod:'transferencia',ivaApplied:!!data.ivaApplied,iva,
+      closedAt:FBts(),updatedAt:FBts(),closedBy:'Pago en línea (automático)'});
+    won=true;
+  });
+  if(!won) return;
+  const cName=(data.clientName||'').trim();
+  if(!cName) return;
+  try{
+    const earned=items.filter(i=>i.status!=='cancelled').reduce((a,i)=>a+earnPoints(i.price||0),0);
+    if(earned<=0) return;
+    const ck=normalizeClientKey(cName);
+    const cRef=db.collection('clients').doc(ck);
+    const cSnap=await cRef.get();
+    if(cSnap.exists){
+      const prev=cSnap.data()||{};
+      await cRef.update({points:(prev.points||0)+earned,totalOrders:(prev.totalOrders||0)+1,totalSpent:(prev.totalSpent||0)+total,lastVisit:FBts(),updatedAt:FBts(),name:cName});
+    } else {
+      await cRef.set({name:cName,key:ck,points:earned,totalOrders:1,totalSpent:total,createdAt:FBts(),lastVisit:FBts(),updatedAt:FBts()});
+    }
+    await db.collection('point_transactions').add({clientId:ck,clientName:cName,type:'earn',points:earned,orderId,orderTotal:total,createdAt:FBts(),createdBy:'App (pago en línea)'});
+  }catch(e){ console.warn('[Xocoxtly] puntos:',e.message); }
 }
 async function pendingOnlinePayment(on, user){
   await sendPaidOnlineToKitchen(on,user,{payStatus:'pending', payPendingBy:user.name, payPendingUntil:Date.now()+payWindowMs()});
@@ -2468,7 +2514,7 @@ async function createOnlineKitchenOrder(on, {deliveryCost, ivaApplied}, user, on
       '🌐 App '+on.code,
       cust.phone?'📞 '+cust.phone:'',
       pay.method==='transferencia'
-        ?(onPatch.payStatus==='confirmed'?'Transferencia CONFIRMADA':'Transferencia PENDIENTE de verificar')
+        ?(onPatch.payStatus==='confirmed'?'Transferencia CONFIRMADA':onPatch.payStatus==='not_reflected'?'Transferencia AÚN NO REFLEJADA':'Transferencia PENDIENTE de verificar')
         :'Paga en efectivo',
       on.invoice?'Requiere factura':'',
       on.scheduledTime?'Lo pidió para las '+on.scheduledTime:'',
@@ -2486,6 +2532,7 @@ async function createOnlineKitchenOrder(on, {deliveryCost, ivaApplied}, user, on
       channel:'app', onlineOrderId:on.id, onlineCode:on.code, clientPhone:cust.phone||'',
       onlinePayMethod:pay.method||'efectivo',
       ...(pay.method==='transferencia'?{transferStatus:onPatch.payStatus||'pending'}:{}),
+      ...(pay.method==='transferencia'&&onPatch.payStatus==='confirmed'?PREPAID_PATCH():{}),
       itemsReady:false, createdAt:FBts(), updatedAt:FBts(),
     };
     if(pay.method==='efectivo'&&+pay.cashAmount>0) orderData.billeteCliente=+pay.cashAmount;
@@ -2536,6 +2583,7 @@ function OnlineOrderSync(){
       const push=()=>{
         if(!ord||!items) return;
         const next=onlineStatusFrom(ord,items);
+        if(next==='delivered'&&ord.prepaid&&ord.status!=='closed') closePrepaidOrder(on.orderId,items).catch(e=>console.warn('[Xocoxtly] cierre pagado:',e.message));
         if(next===statusRef.current[on.id]) return;
         statusRef.current[on.id]=next;
         const upd={status:next,updatedAt:FBts()};
@@ -2616,63 +2664,118 @@ async function ocrImage(dataUrl){
 }
 const BANKS=['BBVA','Bancomer','Banorte','Santander','Banamex','Citibanamex','HSBC','Scotiabank','Inbursa','Banco Azteca','Azteca','BanCoppel','Coppel','Nu México','Nu','Spin by OXXO','Spin','Mercado Pago','STP','Hey Banco','Banregio','Afirme','Albo','Klar','Stori','Bajío','BanBajío','Banjército','Bienestar','Multiva','Monex','Openbank','Ualá','Cuenca','Fondeadora','Vexi','Didi','Revolut'];
 const norm=t=>t.normalize('NFD').replace(/[\u0300-\u036f]/g,'').toLowerCase();
+const MESES={ene:0,feb:1,mar:2,abr:3,may:4,jun:5,jul:6,ago:7,sep:8,set:8,oct:9,nov:10,dic:11};
+// Fecha y hora del comprobante → milisegundos (hora local). null si no se puede leer.
+function receiptDateTime(raw){
+  let y,mo,d;
+  let m=raw.match(/\b(\d{1,2})[\/.-](\d{1,2})[\/.-](\d{2,4})\b/);
+  if(m){ d=+m[1]; mo=+m[2]-1; y=+m[3]; }
+  else if((m=raw.match(/\b(\d{4})-(\d{2})-(\d{2})\b/))){ y=+m[1]; mo=+m[2]-1; d=+m[3]; }
+  else if((m=norm(raw).match(/\b(\d{1,2})\s*(?:de\s*)?(ene|feb|mar|abr|may|jun|jul|ago|sep|set|oct|nov|dic)[a-z]*\.?\s*(?:de\s*|del\s*)?,?\s*(\d{2,4})\b/))){ d=+m[1]; mo=MESES[m[2]]; y=+m[3]; }
+  else return null;
+  if(y<100) y+=2000;
+  const t=norm(raw).match(/\b(\d{1,2}):(\d{2})(?::(\d{2}))?\s*(a\.?\s*m\.?|p\.?\s*m\.?)?/);
+  let h=0,mi=0,se=0;
+  if(t){ h=+t[1]; mi=+t[2]; se=+(t[3]||0); const ap=(t[4]||'').replace(/[\s.]/g,''); if(ap==='pm'&&h<12) h+=12; if(ap==='am'&&h===12) h=0; }
+  const dt=new Date(y,mo,d,h,mi,se);
+  if(isNaN(dt)||dt.getMonth()!==mo) return null;
+  return {ms:dt.getTime(), hasTime:!!t};
+}
 // Saca los datos útiles para rastrear la transferencia. Pensado para capturas de apps
 // bancarias mexicanas (SPEI): clave de rastreo, referencia, monto, fecha, cuentas, folio…
+// Devuelve {fields:[{key,label,value,tone?}], meta:{amount,at,hasTime,destEnd,originEnd}}.
+// Ojo: Firestore no acepta undefined, así que nada aquí lleva valores undefined.
 function parseTransferReceipt(text, expected={}){
   const raw=String(text||'').replace(/\r/g,'');
   const lines=raw.split('\n').map(l=>l.replace(/[|]/g,' ').replace(/\s+/g,' ').trim()).filter(Boolean);
   const nl=lines.map(norm);
   const out=[]; const seen=new Set();
-  const add=(key,label,value,tone)=>{ value=String(value||'').trim().replace(/[.,;:]+$/,''); if(!value||seen.has(key)) return; seen.add(key); out.push({key,label,value,tone}); };
-  // Valor en la misma línea después de la etiqueta, o en la línea siguiente.
-  const after=(re,valRe)=>{
+  const add=(key,label,value,tone)=>{
+    value=String(value||'').trim().replace(/[.,;:]+$/,''); if(!value||seen.has(key)) return; seen.add(key);
+    const f={key,label,value}; if(tone) f.tone=tone; out.push(f);
+  };
+  // Valor en la misma línea después de la etiqueta, o en las dos líneas siguientes.
+  const after=(re,valRe,skip)=>{
     for(let i=0;i<nl.length;i++){
       const m=nl[i].match(re); if(!m) continue;
+      if(skip&&skip.test(nl[i])) continue;
       const rest=lines[i].slice(m.index+m[0].length).replace(/^[\s:#.\-]+/,'');
-      const cands=[rest,lines[i+1]||'',lines[i+2]||''];
-      for(const c of cands){ const v=c.match(valRe); if(v) return v[1]||v[0]; }
+      for(const c of [rest,lines[i+1]||'',lines[i+2]||'']){ const v=c.match(valRe); if(v) return v[1]||v[0]; }
     }
     return null;
   };
-  const rastreo=after(/clave\s*de\s*rastreo|rastreo|tracking/, /\b([A-Z0-9]{8,30})\b/i);
+  // Los valores deben llevar al menos un dígito (así no se toma "operación" como folio).
+  const rastreo=after(/clave\s*de\s*rastreo|rastreo|tracking/, /\b(?=[A-Z0-9]*\d)([A-Z0-9]{8,30})\b/i);
   if(rastreo) add('rastreo','CLAVE DE RASTREO',rastreo.toUpperCase());
   const ref=after(/referencia(\s*numerica)?|ref\.?\s*num/, /\b(\d{1,10})\b/);
   if(ref) add('referencia','REFERENCIA NUMÉRICA',ref);
-  const folio=after(/folio|numero\s*de\s*operacion|no\.?\s*de\s*operacion|autorizacion|clave\s*de\s*operacion|id\s*de\s*operacion/, /\b([A-Z0-9-]{4,30})\b/i);
+  const folio=after(/folio|numero\s*de\s*operacion|no\.?\s*de\s*operacion|autorizacion|clave\s*de\s*operacion|id\s*de\s*operacion/, /\b(?=[A-Z0-9-]*\d)([A-Z0-9-]{4,30})\b/i);
   if(folio&&folio!==rastreo&&folio!==ref) add('folio','FOLIO / OPERACIÓN',folio);
-  // Monto: el que está junto a importe/monto/total o el mayor con centavos.
+  // Monto: el que está junto a importe/monto/total; si no, el mayor con centavos.
   const amounts=[];
   lines.forEach((l,i)=>{ (l.match(/\$\s?\d{1,3}(?:[,\s]\d{3})*(?:\.\d{2})?|\b\d{1,3}(?:,\d{3})*\.\d{2}\b/g)||[]).forEach(a=>{
-    const v=parseFloat(a.replace(/[$,\s]/g,'')); if(v>0&&v<1e6) amounts.push({v,lab:/importe|monto|cantidad|total|enviaste|transferiste/.test(nl[i])||/importe|monto|cantidad|total/.test(nl[i-1]||'')});
+    const v=parseFloat(a.replace(/[$,\s]/g,'')); if(v>0&&v<1e7) amounts.push({v,lab:/importe|monto|cantidad|total|enviaste|transferiste/.test(nl[i])||/importe|monto|cantidad|total/.test(nl[i-1]||'')});
   }); });
-  const amt=(amounts.find(a=>a.lab)||amounts.sort((a,b)=>b.v-a.v)[0]);
-  if(amt){
-    const exp=+expected.total||0;
-    add('monto','MONTO',amt.v.toFixed(2), exp? (Math.abs(amt.v-exp)<0.5?'good':'bad') : undefined);
-  }
-  const fecha=raw.match(/\b(\d{1,2}[\/.-]\d{1,2}[\/.-]\d{2,4}|\d{1,2}\s*(?:de\s*)?(?:ene|feb|mar|abr|may|jun|jul|ago|sep|oct|nov|dic)[a-z]*\.?\s*(?:de\s*)?\d{2,4})\b/i);
-  const hora=raw.match(/\b(\d{1,2}:\d{2}(?::\d{2})?\s*(?:[ap]\.?\s*m\.?|hrs?)?)/i);
+  const amt=(amounts.find(a=>a.lab)||amounts.slice().sort((a,b)=>b.v-a.v)[0]);
+  const exp=+expected.total||0;
+  if(amt) add('monto','MONTO',amt.v.toFixed(2), exp?(Math.abs(amt.v-exp)<0.5?'good':'bad'):'');
+  const dt=receiptDateTime(raw);
+  const fecha=raw.match(/\b(\d{1,2}[\/.-]\d{1,2}[\/.-]\d{2,4}|\d{1,2}\s*(?:de\s*)?(?:ene|feb|mar|abr|may|jun|jul|ago|sep|oct|nov|dic)[a-z]*\.?\s*(?:de\s*)?,?\s*\d{2,4})\b/i);
+  const hora=raw.match(/\b(\d{1,2}:\d{2}(?::\d{2})?\s*(?:[ap]\.?\s*m\.?|hrs?|h)?)/i);
   if(fecha||hora) add('fecha','FECHA Y HORA',[fecha&&fecha[1],hora&&hora[1]].filter(Boolean).join(' · '));
+  // Cuentas: destino (la de Xocoxtly) y origen (la del cliente), con o sin asteriscos/puntos.
+  const ACC=/(?:[•*·∙x]+\s*|\.{2,}\s*|k{2}\s*)?(\d{3,18})\b/i;
   const clabes=[...new Set((raw.replace(/(\d)\s(?=\d)/g,'$1').match(/\b\d{18}\b/g)||[]))];
-  const masked=raw.match(/(?:\*{2,}|x{2,}|•{2,})\s?(\d{3,4})/i);
-  const cuentaDest=after(/cuenta\s*(destino|beneficiari)|clabe|a\s*la\s*cuenta|cuenta\s*de\s*destino|para\b/, /((?:\*{2,}|x{2,}|•{2,})?\s?\d{4,18})/i);
-  if(clabes[0]) add('cuenta','CUENTA / CLABE',clabes[0], expected.clabe?(clabes.includes(expected.clabe)?'good':undefined):undefined);
-  else if(cuentaDest) add('cuenta','CUENTA DESTINO',cuentaDest);
-  else if(masked) add('cuenta','CUENTA (TERMINACIÓN)','…'+masked[1]);
+  const destRe=/cuenta\s*(de\s*)?(destino|abono|beneficiari\w*|receptora)|clabe\s*(de\s*)?(destino|beneficiari\w*)|tarjeta\s*(de\s*)?destino|a\s*la\s*cuenta|cuenta\s*clabe|^clabe$|^para$|cuenta\s*del\s*beneficiario/;
+  const origRe=/cuenta\s*(de\s*)?(origen|cargo|retiro)|cuenta\s*del\s*ordenante|tarjeta\s*(de\s*)?origen|desde\s*la\s*cuenta/;
+  let dest=after(destRe,ACC,origRe);
+  const orig=after(origRe,ACC);
+  if(!dest&&expected.clabe&&clabes.includes(expected.clabe)) dest=expected.clabe;
+  if(!dest&&clabes.length===1) dest=clabes[0];
+  const destEnd=dest?String(dest).slice(-4):'';
+  const endings=expected.endings||[];
+  if(dest) add('cuenta',dest.length>=10?'CUENTA DESTINO':'CUENTA DESTINO (TERMINACIÓN)',dest.length>=10?dest:'…'+destEnd,
+    endings.length?(endings.includes(destEnd)||(expected.clabe&&dest===expected.clabe)?'good':'bad'):'');
+  if(orig) add('origen','CUENTA DE ORIGEN (CLIENTE)','…'+String(orig).slice(-4));
   const conc=after(/concepto|motivo|descripcion/, /(.{2,60})/);
   if(conc){
     const okC=expected.code&&norm(conc).includes(norm(expected.code));
-    add('concepto','CONCEPTO',conc, expected.code?(okC?'good':'bad'):undefined);
+    add('concepto','CONCEPTO',conc, expected.code?(okC?'good':'bad'):'');
   }
   const benef=after(/beneficiario|destinatario|nombre\s*del\s*beneficiario|enviado\s*a|para:|^para$/, /([A-Za-zÁÉÍÓÚÑáéíóúñ .]{4,60})/);
   if(benef) add('beneficiario','BENEFICIARIO',benef);
-  const ord=after(/ordenante|remitente|de\s*la\s*cuenta|enviado\s*por|origen/, /([A-Za-zÁÉÍÓÚÑáéíóúñ .]{4,60})/);
+  const ord=after(/ordenante|remitente|enviado\s*por/, /([A-Za-zÁÉÍÓÚÑáéíóúñ .]{4,60})/);
   if(ord) add('ordenante','ORDENANTE',ord);
   const banks=BANKS.filter(b=>new RegExp('\\b'+b.replace(/ /g,'\\s*')+'\\b','i').test(raw));
   if(banks.length) add('bancos','BANCOS QUE APARECEN',[...new Set(banks)].slice(0,3).join(' · '));
-  return out;
+  return {fields:out, meta:{amount:amt?amt.v:null, at:dt?dt.ms:null, hasTime:dt?dt.hasTime:false, destEnd:destEnd||null, originEnd:orig?String(orig).slice(-4):null}};
 }
-
+// Terminaciones de la cuenta de Xocoxtly: las de la CLABE (últimos 4 y los 4 de la cuenta
+// dentro de la CLABE) más las que se capturen a mano en Tienda (cuenta o tarjeta).
+function xocoAccountEndings(cfg){
+  const c=String((cfg&&cfg.clabe)||'').replace(/\D/g,'');
+  const extra=String((cfg&&cfg.accountEndings)||'').split(/[^0-9]+/).filter(x=>x.length>=4).map(x=>x.slice(-4));
+  return [...new Set([c.length===18?c.slice(-4):'', c.length===18?c.slice(13,17):'', ...extra].filter(Boolean))];
+}
+// Revisión automática del comprobante contra el pedido. ok: true / false / null (no se pudo leer).
+function proofChecks(on, proof, cfg){
+  const meta=(proof&&proof.ocr&&proof.ocr.meta)||{};
+  const fields=(proof&&proof.ocr&&proof.ocr.fields)||[];
+  const created=tsD(on.createdAt);
+  const endings=xocoAccountEndings(cfg);
+  const conc=fields.find(f=>f.key==='concepto');
+  const at=+meta.at||0;
+  return [
+    {k:'cuenta', label:`Terminación de la cuenta de Xocoxtly${endings.length?' ('+endings.map(e=>'…'+e).join(', ')+')':''}`,
+      ok: meta.destEnd&&endings.length ? endings.includes(meta.destEnd) : null, got: meta.destEnd?'…'+meta.destEnd:''},
+    {k:'hora', label:'Pagado después de hacer el pedido',
+      // Los comprobantes suelen traer solo hora y minutos: tolerancia de 2 min.
+      ok: at&&created ? (meta.hasTime ? at>=created.getTime()-2*60000 : new Date(at).toDateString()===created.toDateString()) && at<=Date.now()+10*60000 : null,
+      got: at?new Date(at).toLocaleString('es-MX',{day:'numeric',month:'short',hour:'2-digit',minute:'2-digit'}):''},
+    {k:'monto', label:`Monto ${$f(on.finalTotal||0)}`, ok: meta.amount!=null ? Math.abs(meta.amount-(+on.finalTotal||0))<0.5 : null, got: meta.amount!=null?$f(meta.amount):''},
+    {k:'concepto', label:`Concepto “${transferConcept(on)}”`, ok: conc ? conc.tone==='good' : null, got: conc?conc.value:''},
+  ];
+}
 function usePaymentProof(onId, enabled=true){
   const [p,setP]=useState(null);
   useEffect(()=>{
@@ -2694,12 +2797,14 @@ function useProofOcr(on, proof, cfg){
     running.current=on.id+':'+ver;
     setSt({busy:true,err:''});
     ocrImage(proof.image).then(text=>{
-      const fields=parseTransferReceipt(text,{total:on.finalTotal,code:on.code,clabe:(cfg&&cfg.clabe||'').replace(/\D/g,'')});
-      return db.collection(PROOF_COL).doc(on.id).set({ocr:{n:ver,text:text.slice(0,4000),fields,at:FBts()}},{merge:true});
+      const r=parseTransferReceipt(text,{total:on.finalTotal,code:on.code,clabe:String((cfg&&cfg.clabe)||'').replace(/\D/g,''),endings:xocoAccountEndings(cfg)});
+      // JSON quita cualquier undefined que se cuele: Firestore los rechaza.
+      const ocr=JSON.parse(JSON.stringify({n:ver,text:text.slice(0,4000),fields:r.fields,meta:r.meta}));
+      return db.collection(PROOF_COL).doc(on.id).set({ocr:{...ocr,at:FBts()}},{merge:true});
     }).then(()=>setSt({busy:false,err:''}))
-      .catch(e=>{ running.current=''; setSt({busy:false,err:e.message||'No se pudo leer el comprobante.'}); });
-  },[on.id,ver]);
-  return st;
+      .catch(e=>{ running.current=''; console.warn('[Xocoxtly] OCR:',e); setSt({busy:false,err:'No se pudo leer el comprobante automáticamente.'}); });
+  },[on.id,ver,st.retry]);
+  return {...st, retry:()=>{ running.current=''; setSt(x=>({busy:false,err:'',retry:(x.retry||0)+1})); }};
 }
 
 function ProofViewer({src,onClose}){
@@ -2723,6 +2828,8 @@ function PaymentReviewCard({on,user,cfg}){
   const act=async(fn,msg)=>{ if(busy) return; setBusy(true); try{ await fn(); }catch(e){ alert(msg+': '+e.message); } setBusy(false); };
   const fields=(proof&&proof.ocr&&proof.ocr.fields)||[];
   const mins=Math.round(payWindowMs(cfg)/60000);
+  const checks=proof&&proof.ocr?proofChecks(on,proof,cfg):[];
+  const allOk=checks.length>0&&checks.every(c=>c.ok===true);
   return (
     <div className="fu pulsered" style={{background:'#fff',border:`2px solid ${C.amber}`,borderRadius:14,padding:'12px',marginBottom:12}}>
       <div style={{display:'flex',alignItems:'center',gap:8,flexWrap:'wrap'}}>
@@ -2741,7 +2848,23 @@ function PaymentReviewCard({on,user,cfg}){
           <div style={{minWidth:0}}>
             {proof.rastreo&&<CopyChip label="RASTREO QUE ESCRIBIÓ EL CLIENTE" value={String(proof.rastreo)}/>}
             {ocr.busy&&<p style={{fontSize:13,color:C.blue,fontWeight:700,marginTop:6}}>⏳ Leyendo el comprobante…</p>}
-            {ocr.err&&<p style={{fontSize:12.5,color:C.red,marginTop:6}}>{ocr.err} Revisa la imagen a mano.</p>}
+            {ocr.err&&(
+              <div style={{marginTop:6}}>
+                <p style={{fontSize:12.5,color:C.red}}>{ocr.err} Revisa la imagen a mano.</p>
+                <button onClick={ocr.retry} style={{marginTop:6,padding:'6px 10px',minHeight:34,fontSize:12.5,background:C.blueL,color:C.blue}}>↻ Volver a leer</button>
+              </div>
+            )}
+            {checks.length>0&&(
+              <div style={{background:allOk?C.greenL:'#fafaf8',border:`1.5px solid ${allOk?C.green+'66':C.border}`,borderRadius:10,padding:'8px 10px',marginTop:6}}>
+                <div style={{fontSize:10.5,fontWeight:800,letterSpacing:.5,color:allOk?C.green:C.muted,marginBottom:4}}>REVISIÓN AUTOMÁTICA</div>
+                {checks.map(c=>(
+                  <div key={c.k} style={{display:'flex',gap:6,fontSize:13,padding:'2px 0',color:c.ok===false?C.red:C.text}}>
+                    <span style={{width:16,flex:'none',fontWeight:800,color:c.ok===true?C.green:c.ok===false?C.red:C.muted}}>{c.ok===true?'✓':c.ok===false?'✗':'?'}</span>
+                    <span style={{flex:1,minWidth:0}}>{c.label}{c.got?<span style={{color:C.muted}}> · leído: {c.got}</span>:c.ok===null?<span style={{color:C.muted}}> · no se pudo leer</span>:null}</span>
+                  </div>
+                ))}
+              </div>
+            )}
             {fields.map(f=><CopyChip key={f.key} label={f.label+(f.tone==='good'?' ✓':f.tone==='bad'?(f.key==='monto'?` ✗ · ESPERADO ${$f(on.finalTotal||0)}`:' ✗'):'')} value={f.value} tone={f.tone}/>)}
             {fields.some(f=>f.key==='rastreo')&&<p style={{fontSize:11.5,color:C.muted,marginTop:4}}>El lector puede confundir O con 0 o I con 1: compara la clave con la imagen antes de buscarla.</p>}
             {!ocr.busy&&proof.ocr&&!fields.length&&<p style={{fontSize:12.5,color:C.muted,marginTop:6}}>No se encontraron datos de rastreo. Revisa la imagen a mano.</p>}
@@ -2770,7 +2893,13 @@ function PaymentReviewCard({on,user,cfg}){
         </div>
       ) : (
         <div style={{display:'grid',gridTemplateColumns:'repeat(auto-fit,minmax(150px,1fr))',gap:8,marginTop:10}}>
-          <button disabled={busy||!proof} onClick={()=>act(()=>confirmOnlinePayment(on,user),'No se pudo confirmar')} style={{background:C.green,color:'#fff'}}>{busy?'Guardando…':'✓ Pago confirmado'}</button>
+          <button disabled={busy||!proof} onClick={()=>act(()=>confirmOnlinePayment(on,user),'No se pudo confirmar')} style={{background:C.green,color:'#fff',lineHeight:1.15}}>
+            {busy?'Guardando…':'✓ Pago confirmado'}<span style={{display:'block',fontSize:11,fontWeight:600,opacity:.9}}>Ya cayó en la cuenta</span>
+          </button>
+          <button disabled={busy||!proof} onClick={()=>act(()=>notReflectedOnlinePayment(on,user),'No se pudo guardar')}
+            style={{background:allOk?C.blue:C.blueL,color:allOk?'#fff':C.blue,lineHeight:1.15,boxShadow:allOk?`0 0 0 3px ${C.blue}33`:'none'}}>
+            🧾 Pago aún no reflejado<span style={{display:'block',fontSize:11,fontWeight:600,opacity:.9}}>Comprobante válido · pasa a cocina</span>
+          </button>
           <button disabled={busy||!proof} onClick={()=>act(()=>pendingOnlinePayment(on,user),'No se pudo guardar')} style={{background:C.amber,color:'#fff',lineHeight:1.15}}>
             🕓 Pago pendiente<span style={{display:'block',fontSize:11,fontWeight:600,opacity:.9}}>Pasa a cocina · reviso en {mins} min</span>
           </button>
@@ -2814,27 +2943,30 @@ function PendingPaymentRow({on,user,now,cfg}){
   const proof=usePaymentProof(on.id);
   const [busy,setBusy]=useState(false);
   const [view,setView]=useState(false);
+  const nr=on.payStatus==='not_reflected';   // comprobante válido, sin temporizador
   const left=(+on.payPendingUntil||0)-now;
-  const late=left<=0;
+  const late=!nr&&left<=0;
   const act=async fn=>{ if(busy) return; setBusy(true); try{ await fn(); }catch(e){ alert(e.message); } setBusy(false); };
   // Primero la clave que escribió el cliente; si no hay, la que leyó el OCR.
   const ocrR=proof&&proof.ocr&&(proof.ocr.fields||[]).find(f=>f.key==='rastreo');
   const rastreo=proof&&proof.rastreo?{value:String(proof.rastreo)}:ocrR;
   return (
-    <div className={late?'fu pulsered':''} style={{background:late?C.amberL:'#fff',border:`${late?2:1}px solid ${C.amber}`,borderRadius:12,padding:'10px 12px',marginBottom:8}}>
+    <div className={late?'fu pulsered':''} style={{background:late?C.amberL:'#fff',border:`${late?2:1}px solid ${nr?C.blue:C.amber}`,borderRadius:12,padding:'10px 12px',marginBottom:8}}>
       <div style={{display:'flex',alignItems:'center',gap:8,flexWrap:'wrap'}}>
-        <b>🕓 {on.code}</b>
+        <b>{nr?'🧾':'🕓'} {on.code}</b>
         {on.orderNumber&&<span style={{fontSize:11,color:'#b0ada5',fontWeight:600}}>#{on.orderNumber}</span>}
-        <Badge txt="Pago pendiente" color={C.amber} bg={C.amberL}/>
+        <Badge txt={nr?'Pago aún no reflejado':'Pago pendiente'} color={nr?C.blue:C.amber} bg={nr?C.blueL:C.amberL}/>
         <span style={{marginLeft:'auto',fontWeight:800}}>{$f(on.finalTotal||0)}</span>
       </div>
       <div style={{color:late?'#7a4a00':C.muted,fontSize:12.5,marginTop:3,fontWeight:late?700:500}}>
-        Ya está en cocina · {late?`⏰ Toca volver a verificar el depósito (hace ${fmtLeft(left)})`:`vuelve a verificar en ${fmtLeft(left)}`} · marcó {on.payPendingBy||'—'}
+        👤 {(on.customer||{}).name} · Ya está en cocina · {nr
+          ?`comprobante válido, falta que se refleje el depósito · marcó ${on.payNotReflectedBy||'—'}`
+          :<>{late?`⏰ Toca volver a verificar el depósito (hace ${fmtLeft(left)})`:`vuelve a verificar en ${fmtLeft(left)}`} · marcó {on.payPendingBy||'—'}</>}
       </div>
       {rastreo&&<CopyChip label="CLAVE DE RASTREO" value={rastreo.value}/>}
       <div style={{display:'flex',gap:8,marginTop:8,flexWrap:'wrap'}}>
         {proof&&<button onClick={()=>setView(true)} style={{flex:'1 1 100px',background:C.blueL,color:C.blue}}>🔍 Comprobante</button>}
-        <button disabled={busy} onClick={()=>act(()=>confirmOnlinePayment(on,user))} style={{flex:'1 1 100px',background:C.green,color:'#fff'}}>✓ Ya llegó</button>
+        <button disabled={busy} onClick={()=>act(()=>confirmOnlinePayment(on,user))} style={{flex:'1 1 100px',background:C.green,color:'#fff'}}>✓ Pago confirmado</button>
         {late&&<button disabled={busy} onClick={()=>act(()=>extendOnlinePayment(on,'payPendingUntil'))} style={{flex:'1 1 100px',background:C.amberL,color:C.amber}}>Esperar más</button>}
         <button disabled={busy} onClick={()=>{ if(confirm('¿Marcar que el depósito NO llegó? El pedido sigue su curso; cóbralo al entregar o habla con el cliente.')) act(()=>unpaidOnlinePayment(on,user)); }} style={{flex:'1 1 100px',background:C.redL,color:C.red}}>✗ No llegó</button>
       </div>
@@ -3000,6 +3132,7 @@ function OnlineTrackingRow({on,user}){
             <Badge txt={st.txt} color={st.c} bg={st.bg}/>
             {on.payStatus==='confirmed'&&<Badge txt="💸 Transferencia confirmada" color={C.green} bg={C.greenL}/>}
             {on.payStatus==='pending'&&<Badge txt="🕓 Pago pendiente" color={C.amber} bg={C.amberL}/>}
+            {on.payStatus==='not_reflected'&&<Badge txt="🧾 Pago aún no reflejado" color={C.blue} bg={C.blueL}/>}
             {on.payStatus==='unpaid'&&<Badge txt="⚠️ Depósito no llegó · cobrar" color={C.red} bg={C.redL}/>}
             {on.scheduledTime&&<span style={{fontSize:12,color:'#7a4a00',fontWeight:700}}>⏰ Pidió para las {on.scheduledTime}</span>}
           </div>
@@ -3062,7 +3195,7 @@ function OnlineStorePanel({cfg}){
       if(clabe&&clabe.length!==18&&!confirm(`La CLABE tiene ${clabe.length} dígitos (deben ser 18). ¿Guardar de todos modos?`)){ setSaving(false); return; }
       await saveOnlineConfig({opensAt:form.opensAt,closesAt:form.closesAt,whatsapp:(form.whatsapp||'').trim(),
         transferInfo:(form.transferInfo||'').trim(),notice:(form.notice||'').trim(),special,
-        bankName:(form.bankName||'').trim(),clabe,bankHolder:(form.bankHolder||'').trim(),
+        bankName:(form.bankName||'').trim(),clabe,bankHolder:(form.bankHolder||'').trim(),accountEndings:String(form.accountEndings||'').trim(),
         payWindowMin:Math.max(1,Math.min(180,parseInt(form.payWindowMin,10)||ONLINE_PAY_WINDOW_DEFAULT))});
       setDirty(false);
     }catch(e){ alert('No se pudo guardar: '+e.message); }
@@ -3126,6 +3259,7 @@ function OnlineStorePanel({cfg}){
         <label style={olLbl}>A NOMBRE DE</label>
         <input value={form.bankHolder||''} onChange={e=>set('bankHolder',e.target.value)} placeholder="Titular de la cuenta" maxLength={80}/>
         <div style={{display:'grid',gridTemplateColumns:'repeat(auto-fit,minmax(180px,1fr))',gap:10}}>
+          <div><label style={olLbl}>TERMINACIONES DE CUENTA O TARJETA (opcional)</label><input value={form.accountEndings||''} onChange={e=>set('accountEndings',e.target.value.replace(/[^0-9, ]/g,''))} placeholder="Ej. 4567, 8901" inputMode="numeric" maxLength={40}/></div>
           <div><label style={olLbl}>MINUTOS PARA PAGAR / VOLVER A VERIFICAR</label><input type="number" min={1} max={180} value={form.payWindowMin??15} onChange={e=>set('payWindowMin',e.target.value)} inputMode="numeric"/></div>
         </div>
         <label style={olLbl}>NOTA PARA TRANSFERENCIAS (opcional)</label>
@@ -3213,7 +3347,7 @@ function PedidosEnLinea({user,onBack,onLogout}){
   // Transferencias: comprobantes por revisar, pedidos esperando pago y pagos pendientes ya en cocina.
   const payReview=active.filter(o=>o.status==='awaiting_payment'&&o.payStatus==='review');
   const payWaiting=active.filter(o=>(o.status==='awaiting_payment'&&o.payStatus!=='review')||(o.status==='accepting'&&o.payStatus));
-  const payPending=active.filter(o=>o.orderId&&o.payStatus==='pending');
+  const payPending=active.filter(o=>o.orderId&&(o.payStatus==='pending'||o.payStatus==='not_reflected'));
   const tracking=active.filter(o=>!['pending','accepting','quality_check','awaiting_payment'].includes(o.status)).reverse();
   const attention=pending.length+quality.length+payReview.length;
   return (
@@ -3244,7 +3378,7 @@ function PedidosEnLinea({user,onBack,onLogout}){
             )}
             {payPending.length>0&&(
               <>
-                <p style={{color:C.amber,fontSize:12,fontWeight:800,letterSpacing:.5,margin:'0 2px 8px'}}>🕓 PAGOS PENDIENTES DE VERIFICAR ({payPending.length})</p>
+                <p style={{color:C.amber,fontSize:12,fontWeight:800,letterSpacing:.5,margin:'0 2px 8px'}}>🕓 PAGOS POR CONFIRMAR ({payPending.length}) · YA EN COCINA</p>
                 {payPending.map(on=><PendingPaymentRow key={on.id} on={on} user={user} now={now} cfg={cfg}/>)}
               </>
             )}
@@ -3637,7 +3771,10 @@ function MeseroApp({user,onLogout,onSwitchRole}) {
                       {o.saleType==='domicilio'&&<Badge txt="🛵 Domicilio" color={C.blue} bg={C.blueL}/>}
                       {o.saleType==='mostrador'&&<Badge txt="🏪 Mostrador" color={C.teal} bg={C.tealL}/>}
                       {(o.paymentMethod==='transferencia'||o.paymentMethod==='mixto')&&<Badge txt={o.paymentMethod==='mixto'?'💵📲 Mixto':'📲 Transfer'} color={C.purple} bg={C.purpleL}/>}
-                      {o.status==='closed'&&<Badge txt="✓ Pagado" color={C.green} bg={C.greenL}/>}
+                      {(o.status==='closed'||o.prepaid)&&<Badge txt={o.status==='closed'?'✓ Pagado':'✅ PAGADO · en línea'} color={C.green} bg={C.greenL}/>}
+                      {!o.prepaid&&o.status!=='closed'&&o.transferStatus==='not_reflected'&&<Badge txt="🧾 Transferencia por reflejarse" color={C.blue} bg={C.blueL}/>}
+                      {!o.prepaid&&o.status!=='closed'&&o.transferStatus==='pending'&&<Badge txt="🕓 Transferencia por verificar" color={C.amber} bg={C.amberL}/>}
+                      {!o.prepaid&&o.status!=='closed'&&o.transferStatus==='unpaid'&&<Badge txt="⚠️ Cobrar: no llegó la transferencia" color={C.red} bg={C.redL}/>}
                       {o.status==='cancelled'&&<Badge txt="✕ Cancelado" color='#dc2626' bg='#fef2f2'/>}
                     </div>
                     {(o.deliveryTime||o.orderNote)&&(
@@ -4088,7 +4225,7 @@ function OrderDetail({order,user,onBack,onLogout}) {
     setBusy(true);
     try {
       const closeData={
-        status:'closed',total,paymentMethod:payMethod,closedAt:FBts(),updatedAt:FBts(),
+        status:'closed',total,paymentMethod:ord.prepaid?'transferencia':payMethod,closedAt:FBts(),updatedAt:FBts(),
         ivaApplied,iva:ivaAmount,
       };
       if(payMethod==='mixto'){
@@ -4127,7 +4264,7 @@ function OrderDetail({order,user,onBack,onLogout}) {
           });
         }
       }
-      await genPDF({...ord,status:'closed',total,paymentMethod:payMethod,ivaApplied,iva:ivaAmount,montoEfectivo:parseFloat(mixtoEfectivo)||0,montoTransferencia:parseFloat(mixtoTransfer)||0,closedAt:nowTs()});
+      await genPDF({...ord,status:'closed',total,paymentMethod:ord.prepaid?'transferencia':payMethod,ivaApplied,iva:ivaAmount,montoEfectivo:parseFloat(mixtoEfectivo)||0,montoTransferencia:parseFloat(mixtoTransfer)||0,closedAt:nowTs()});
       onBack();
     } catch(e){ alert('Error: '+e.message); }
     setBusy(false);
@@ -4267,7 +4404,7 @@ function OrderDetail({order,user,onBack,onLogout}) {
                 {ord.paymentMethod&&<Badge txt={payLabelE(ord.paymentMethod)} color={C.purple} bg={C.purpleL}/>}
               </>
             ):(
-              <Badge txt="⏳ Sin cobrar" color={C.amber} bg={C.amberL}/>
+              ord.prepaid?<Badge txt="✅ Pagado en línea" color={C.green} bg={C.greenL}/>:<Badge txt="⏳ Sin cobrar" color={C.amber} bg={C.amberL}/>
             )}
           </div>
           <div style={{textAlign:'right'}}>
@@ -4446,6 +4583,16 @@ function OrderDetail({order,user,onBack,onLogout}) {
       {/* Bottom action bar */}
       {(ord.status!=='closed'&&ord.status!=='cancelled') ? (
         <div className="bottom-bar" style={{background:C.card,borderTop:`1px solid ${C.border}`,padding:'12px 14px',display:'flex',flexDirection:'column',gap:8,flexShrink:0,boxShadow:'0 -2px 10px rgba(0,0,0,.05)'}}>
+          {ord.prepaid&&(
+            <div style={{background:C.greenL,border:`1.5px solid ${C.green}66`,borderRadius:10,padding:'8px 12px',color:C.green,fontWeight:800,fontSize:13.5}}>
+              ✅ PAGADO por transferencia en la app · no se cobra.{ord.saleType==='domicilio'?' Se cierra solo cuando el repartidor lo entrega.':''}
+            </div>
+          )}
+          {!ord.prepaid&&['pending','not_reflected'].includes(ord.transferStatus)&&(
+            <div style={{background:C.blueL,borderRadius:10,padding:'8px 12px',color:C.blue,fontWeight:700,fontSize:13}}>
+              🧾 Transferencia de la app {ord.transferStatus==='not_reflected'?'aún no reflejada':'pendiente de verificar'}: confírmala en “Pedidos en línea” en cuanto caiga.
+            </div>
+          )}
           {/* Payment method selector — only shown when closing */}
           {confirm&&(
             <div style={{background:'#f5f3ff',border:`1.5px solid ${C.purple}30`,borderRadius:12,padding:'12px 14px'}}>
@@ -4544,10 +4691,14 @@ function OrderDetail({order,user,onBack,onLogout}) {
               style={{padding:'14px 12px',background:C.redL,color:C.red,border:`1px solid ${C.red}30`,borderRadius:11,fontWeight:700,fontSize:13,flexShrink:0}} title="Cancelar pedido">
               🗑<span className="lbl-wide"> Cancelar</span>
             </button>
-            {ord.status==='open'&&activeItems.length>0&&!hasCart&&(
+            {ord.prepaid&&activeItems.length>0&&!hasCart&&(
+              <button onClick={()=>{ if(window.confirm('Este pedido ya está PAGADO por transferencia en la app. ¿Marcarlo como entregado y cerrarlo?')) closeOrder(); }} disabled={busy}
+                style={{flex:1,padding:'14px',background:C.green,color:'#fff',borderRadius:11,fontWeight:800,fontSize:14}}>{busy?'Cerrando…':'✅ Entregado (ya pagado)'}</button>
+            )}
+            {!ord.prepaid&&ord.status==='open'&&activeItems.length>0&&!hasCart&&(
               <button onClick={requestPayment} style={{flex:1,padding:'14px',background:C.purpleL,color:C.purple,border:`1.5px solid ${C.purple}30`,borderRadius:11,fontWeight:700,fontSize:14}}>💳 Pedir Cuenta</button>
             )}
-            {ord.status==='payment_pending'&&!confirm&&(
+            {!ord.prepaid&&ord.status==='payment_pending'&&!confirm&&(
               <button onClick={()=>setConfirm(true)} style={{flex:1,padding:'14px',background:C.greenL,color:C.green,border:`1.5px solid ${C.greenM}`,borderRadius:11,fontWeight:700,fontSize:14}}>📄 Cerrar y Cobrar</button>
             )}
             {confirm&&(
@@ -6112,7 +6263,7 @@ function GerenciaApp({user,onLogout,onSwitchRole}) {
                             <NotaPedido orden={o} size="compact"/>
                             {o.saleType==='domicilio'&&o.deliveryStatus&&(()=>{const ds=SDELIVERY[o.deliveryStatus]||SDELIVERY.pending;return <div style={{marginTop:4}}><Badge txt={'🛵 '+ds.txt} color={ds.tc} bg={ds.bg}/>{o.deliveryBy&&<span style={{color:C.muted,fontSize:11,marginLeft:6}}>{o.deliveryBy}</span>}</div>;})()}
                             <div style={{display:'flex',gap:6,marginTop:6,flexWrap:'wrap',padding:'6px 10px',background:o.status==='closed'?C.greenL:'#fffbeb',borderRadius:8,alignItems:'center'}}>
-                              {o.status==='closed'?<><Badge txt="✓ Pagado" color={C.green} bg={'#c6f6d5'}/>{o.paymentMethod&&<Badge txt={payLabelE(o.paymentMethod)} color={C.purple} bg={C.purpleL}/>}</>:o.status==='cancelled'?<Badge txt="✕ Cancelado" color='#dc2626' bg='#fef2f2'/>:<Badge txt="⏳ Sin cobrar" color={C.amber} bg={C.amberL}/>}
+                              {(o.status==='closed'||o.prepaid)?<><Badge txt={o.status==='closed'?'✓ Pagado':'✓ Pagado en línea · por entregar'} color={C.green} bg={'#c6f6d5'}/>{o.paymentMethod&&<Badge txt={payLabelE(o.paymentMethod)} color={C.purple} bg={C.purpleL}/>}</>:o.status==='cancelled'?<Badge txt="✕ Cancelado" color='#dc2626' bg='#fef2f2'/>:<Badge txt="⏳ Sin cobrar" color={C.amber} bg={C.amberL}/>}
                             </div>
                           </div>
                           <div style={{textAlign:'right'}}>
@@ -6757,7 +6908,7 @@ function RepartidorApp({user,onLogout,onSwitchRole}) {
                 <Badge txt={payLabelE(selOrder.paymentMethod)} color={C.purple} bg={C.purpleL}/>
               )}
               {selOrder.status==='closed'&&<Badge txt="✓ Pagado" color={C.green} bg={C.greenL}/>}
-              {selOrder.status!=='closed'&&<Badge txt="⏳ Sin cobrar" color={C.amber} bg={C.amberL}/>}
+              {selOrder.status!=='closed'&&(selOrder.prepaid?<Badge txt="✅ Pagado en línea" color={C.green} bg={C.greenL}/>:<Badge txt="⏳ Sin cobrar" color={C.amber} bg={C.amberL}/>)}
             </div>
             <div style={{textAlign:'right'}}>
                 {selOrder.deliveryCost>0&&(
@@ -6820,6 +6971,16 @@ function RepartidorApp({user,onLogout,onSwitchRole}) {
               🔍 Pedido de la app: espera a que el asesor valide la calidad
             </div>
           )}
+          {selOrder.prepaid&&selOrder.status!=='closed'&&(
+            <div style={{width:'100%',padding:'12px 14px',background:C.greenL,color:C.green,border:`2px solid ${C.green}`,borderRadius:11,fontWeight:800,fontSize:15,textAlign:'center'}}>
+              ✅ PAGADO por transferencia · NO cobres al entregar
+            </div>
+          )}
+          {!selOrder.prepaid&&selOrder.status!=='closed'&&selOrder.transferStatus==='unpaid'&&(
+            <div style={{width:'100%',padding:'10px 14px',background:C.redL,color:C.red,borderRadius:11,fontWeight:800,fontSize:14,textAlign:'center'}}>
+              ⚠️ La transferencia no llegó: cobra al entregar
+            </div>
+          )}
           {(!selOrder.deliveryStatus||selOrder.deliveryStatus==='pending')&&(!needsQuality(selOrder)||selOrder.qualityStatus==='validated')&&(
             <button onClick={()=>updateDelivery('in_transit',{deliveryStartedAt:FBts()})}
               disabled={busy}
@@ -6841,7 +7002,7 @@ function RepartidorApp({user,onLogout,onSwitchRole}) {
                 style={{flex:1,padding:'14px',background:C.green,color:'#fff',borderRadius:11,fontWeight:800,fontSize:15,boxShadow:`0 3px 10px ${C.green}40`}}>
                 {busy?'Guardando…':'✅ Entregado'}
               </button>
-              {selOrder.status!=='closed'&&!repConfirm&&(
+              {selOrder.status!=='closed'&&!selOrder.prepaid&&!repConfirm&&(
                 <button onClick={()=>setRepConfirm(true)}
                   style={{flex:1,padding:'14px',background:C.purpleL,color:C.purple,border:`1.5px solid ${C.purple}30`,borderRadius:11,fontWeight:700,fontSize:14}}>
                   💳 Cobrar
@@ -6854,7 +7015,7 @@ function RepartidorApp({user,onLogout,onSwitchRole}) {
               <div style={{flex:1,textAlign:'center',padding:'10px',color:C.green,fontWeight:700,fontSize:14}}>
                 ✅ Entregado — {fmtT(selOrder.deliveryCompletedAt)}
               </div>
-              {selOrder.status!=='closed'&&!repConfirm&&(
+              {selOrder.status!=='closed'&&!selOrder.prepaid&&!repConfirm&&(
                 <button onClick={()=>setRepConfirm(true)}
                   style={{flex:1,padding:'14px',background:C.purpleL,color:C.purple,border:`1.5px solid ${C.purple}30`,borderRadius:11,fontWeight:700,fontSize:14}}>
                   💳 Cobrar
