@@ -434,15 +434,49 @@ const normDoc=d=>({id:d.id,...(d.data?d.data():d)});
 
 // Group identical items within the same order
 // Returns array of {rep, ids, qty} where rep = representative item, ids = all item IDs, qty = count
+/* ── Pedidos agrupados por persona (app de clientes) ──
+   Cada order_item puede traer groupName/groupIdx ("Pedido de María"). Sirve para empacar
+   por persona. Si ningún producto lo trae, todo se ve igual que siempre.          */
+const GROUP_COLORS=['#2563eb','#c2410c','#7c3aed','#0f766e','#be185d','#4d7c0f','#b45309','#0e7490'];
+const groupColor=i=>GROUP_COLORS[(+i||0)%GROUP_COLORS.length];
+const hasPersonGroups=items=>(items||[]).some(i=>i&&i.groupName);
+function sortByPerson(items){
+  if(!hasPersonGroups(items)) return items;
+  return items.map((it,i)=>[it,i]).sort((a,b)=>((a[0].groupIdx??99)-(b[0].groupIdx??99))||a[1]-b[1]).map(x=>x[0]);
+}
+function PersonHeader({name,idx,count,compact}){
+  const col=groupColor(idx);
+  return (
+    <div style={{gridColumn:'1/-1',display:'flex',alignItems:'center',gap:8,padding:compact?'4px 10px':'7px 12px',marginTop:compact?4:6,
+      background:col+'14',borderLeft:`4px solid ${col}`,borderRadius:8,color:col,fontWeight:800,fontSize:compact?13:14}}>
+      <span>👤 {name}</span>
+      {count!=null&&<span style={{marginLeft:'auto',fontSize:12,fontWeight:700,opacity:.85}}>{count} {count===1?'producto':'productos'}</span>}
+    </div>
+  );
+}
+// Como items.map(render), pero ordenado por persona y con un encabezado antes de cada grupo.
+function mapGrouped(items, render, opts={}){
+  if(!hasPersonGroups(items)) return items.map(render);
+  const sorted=sortByPerson(items);
+  const counts={}; sorted.forEach(i=>{ if(i.status!=='cancelled'){ const k=i.groupName||''; counts[k]=(counts[k]||0)+(i.qty||1); } });
+  const out=[]; let last=null;
+  sorted.forEach((it,i)=>{
+    const g=it.groupName||'';
+    if(g!==last){ out.push(<PersonHeader key={'pg-'+g+'-'+i} name={g||'Sin nombre'} idx={it.groupIdx} count={counts[g]||0} compact={opts.compact}/>); last=g; }
+    out.push(render(it,i));
+  });
+  return out;
+}
+
 function groupItems(items) {
   const map = {};
-  for(const it of items) {
+  for(const it of sortByPerson(items)) {
     const extrasKey = JSON.stringify(
       (it.extras||[]).filter(e=>e.name&&e.name.trim())
         .map(e=>({n:e.name.trim(),q:e.qty||'',c:e.cost||0}))
         .sort((a,b)=>a.n.localeCompare(b.n))
     );
-    const key = `${it.orderId||''}||${(it.itemName||'').trim()}||${extrasKey}||${(it.notes||'').trim()}`;
+    const key = `${it.orderId||''}||${it.groupName||''}||${(it.itemName||'').trim()}||${extrasKey}||${(it.notes||'').trim()}`;
     if(!map[key]){ map[key]={rep:it, ids:[it.id], qty:1}; }
     else { map[key].ids.push(it.id); map[key].qty++; }
   }
@@ -1135,8 +1169,15 @@ async function genPDF(order) {
     // Group identical items (same name + extras + notes)
     const groupedItems = groupItems(items);
 
-    let grandTotal=0, alt=false;
+    let grandTotal=0, alt=false, lastGrpPdf=null;
+    const multiGrpPdf=hasPersonGroups(items);
     for(const {rep:it, qty} of groupedItems){
+      if(multiGrpPdf && (it.groupName||'')!==lastGrpPdf){
+        lastGrpPdf=it.groupName||'';
+        doc.setFont('helvetica','bold'); doc.setFontSize(9.5); doc.setTextColor(40,40,40);
+        doc.text(`Pedido de ${lastGrpPdf||'Sin nombre'}`, 14, y+1); y+=6;
+        doc.setFont('helvetica','normal');
+      }
       // ── calculate row height before drawing
       const base  = it.basePrice||it.price||0;
       const extra = it.extraCost||0;
@@ -1390,7 +1431,13 @@ async function genTicket(order) {
 
     // ── ítems
     let itemsHtml = '';
+    let lastGrp = null;
+    const multiGrp = hasPersonGroups(items);
     grouped.forEach(({rep:it,qty})=>{
+      if(multiGrp && (it.groupName||'')!==lastGrp){
+        lastGrp = it.groupName||'';
+        itemsHtml += `<div class="item-note" style="font-weight:700;margin-top:6px">== ${lastGrp||'Sin nombre'} ==</div>`;
+      }
       const base  = it.basePrice||it.price||0;
       const extra = it.extraCost||0;
       const total = (it.price||0)*qty;
@@ -2360,6 +2407,7 @@ function resolveOnlineItems(on){
 function onlineStatusFrom(ord, items){
   if(ord.status==='cancelled') return 'cancelled';
   if(ord.deliveryStatus==='delivered') return 'delivered';
+  if(ord.pickedUp) return 'delivered';   // para recoger, entregado con la transferencia por confirmar
   if(ord.status==='closed' && (!ord.deliveryStatus||ord.deliveryStatus==='pending')) return 'delivered';
   if(ord.deliveryStatus==='arrived') return 'arrived';
   if(ord.deliveryStatus==='in_transit') return 'on_the_way';
@@ -2438,6 +2486,12 @@ async function confirmOnlinePayment(on, user){
     const snap=await ref.get();
     const note=String((snap.exists&&snap.data().orderNote)||'').replace(/Transferencia (PENDIENTE de verificar|AÚN NO REFLEJADA)/,'Transferencia CONFIRMADA');
     await ref.update({...PREPAID_PATCH(), orderNote:note, updatedAt:FBts()});
+    // Si ya se había entregado, se cierra la orden y el pedido sale de las listas.
+    if(on.status==='delivered'){
+      const its=(await db.collection('order_items').where('orderId','==',on.orderId).get()).docs.map(normDoc);
+      await closePrepaidOrder(on.orderId,its);
+      await db.collection(ONLINE_COL).doc(on.id).update({active:false,updatedAt:FBts()});
+    }
     return;
   }
   await sendPaidOnlineToKitchen(on,user,patch);
@@ -2493,7 +2547,7 @@ async function extendOnlinePayment(on, field){
   await db.collection(ONLINE_COL).doc(on.id).update({[field]:Date.now()+payWindowMs(),updatedAt:FBts()});
 }
 async function unpaidOnlinePayment(on, user){
-  await db.collection(ONLINE_COL).doc(on.id).update({payStatus:'unpaid', payUnpaidBy:user.name, updatedAt:FBts()});
+  await db.collection(ONLINE_COL).doc(on.id).update({payStatus:'unpaid', payUnpaidBy:user.name, updatedAt:FBts(), ...(on.status==='delivered'?{active:false}:{})});
   if(on.orderId) await db.collection('orders').doc(on.orderId).update({transferStatus:'unpaid',updatedAt:FBts()}).catch(()=>{});
 }
 async function cancelUnpaidOnlineOrder(on, user){
@@ -2518,6 +2572,7 @@ async function createOnlineKitchenOrder(on, {deliveryCost, ivaApplied}, user, on
         :'Paga en efectivo',
       on.invoice?'Requiere factura':'',
       on.scheduledTime?'Lo pidió para las '+on.scheduledTime:'',
+      Array.isArray(on.groups)&&on.groups.length>1?`${on.groups.length} pedidos: ${on.groups.join(', ')}`:'',
       on.note||'',
     ].filter(Boolean).join(' · ');
     const orderRef=db.collection('orders').doc();
@@ -2531,6 +2586,7 @@ async function createOnlineKitchenOrder(on, {deliveryCost, ivaApplied}, user, on
       ivaApplied:!!ivaApplied, iva,
       channel:'app', onlineOrderId:on.id, onlineCode:on.code, clientPhone:cust.phone||'',
       onlinePayMethod:pay.method||'efectivo',
+      ...(Array.isArray(on.groups)&&on.groups.length>1?{personGroups:on.groups.map(g=>String(g).slice(0,40))}:{}),
       ...(pay.method==='transferencia'?{transferStatus:onPatch.payStatus||'pending'}:{}),
       ...(pay.method==='transferencia'&&onPatch.payStatus==='confirmed'?PREPAID_PATCH():{}),
       itemsReady:false, createdAt:FBts(), updatedAt:FBts(),
@@ -2546,6 +2602,7 @@ async function createOnlineKitchenOrder(on, {deliveryCost, ivaApplied}, user, on
           basePrice:l.posPrice, extraCost:l.extraCost,
           extras:l.extrasClean.map(e=>({name:e.name,qty:'poco',cost:e.cost})), price:l.unitPrice,
           notes:l.kitchenNotes, status:'pending', addedAt:FBts(), sentAt:FBts(),
+          ...(l.groupName?{groupName:String(l.groupName).slice(0,40), groupIdx:Math.max(0,+l.groupIdx||0)}:{}),
         });
       }
     });
@@ -2573,7 +2630,8 @@ function OnlineOrderSync(){
   const active=useActiveOnlineOrders();
   const linked=active.filter(o=>o.orderId&&!['pending','accepting','rejected'].includes(o.status));
   const statusRef=useRef({});
-  linked.forEach(o=>{ statusRef.current[o.id]=o.status; });
+  const payRef=useRef({});   // estado de pago más reciente (el efecto no se reinicia cuando cambia)
+  linked.forEach(o=>{ statusRef.current[o.id]=o.status; payRef.current[o.id]=o.payStatus||''; });
   const key=linked.map(o=>o.id+':'+o.orderId).sort().join('|');
   useEffect(()=>{
     if(!USE_FB||!db||!linked.length) return;
@@ -2587,7 +2645,10 @@ function OnlineOrderSync(){
         if(next===statusRef.current[on.id]) return;
         statusRef.current[on.id]=next;
         const upd={status:next,updatedAt:FBts()};
-        if(next==='delivered'||next==='cancelled') upd.active=false;
+        // Entregado con transferencia aún sin confirmar: sigue activo (en la lista del asesor)
+        // hasta que se confirme el pago.
+        const payOpen=['pending','not_reflected','review'].includes(payRef.current[on.id]);
+        if(next==='cancelled'||(next==='delivered'&&!payOpen)) upd.active=false;
         db.collection(ONLINE_COL).doc(on.id).update(upd).catch(e=>console.warn('[Xocoxtly] sync en línea:',e.message));
       };
       unsubs.push(db.collection('orders').doc(on.orderId).onSnapshot(s=>{
@@ -2944,8 +3005,9 @@ function PendingPaymentRow({on,user,now,cfg}){
   const [busy,setBusy]=useState(false);
   const [view,setView]=useState(false);
   const nr=on.payStatus==='not_reflected';   // comprobante válido, sin temporizador
+  const done=on.status==='delivered';        // ya se entregó y falta confirmar el pago
   const left=(+on.payPendingUntil||0)-now;
-  const late=!nr&&left<=0;
+  const late=(!nr&&left<=0)||done;
   const act=async fn=>{ if(busy) return; setBusy(true); try{ await fn(); }catch(e){ alert(e.message); } setBusy(false); };
   // Primero la clave que escribió el cliente; si no hay, la que leyó el OCR.
   const ocrR=proof&&proof.ocr&&(proof.ocr.fields||[]).find(f=>f.key==='rastreo');
@@ -2959,7 +3021,7 @@ function PendingPaymentRow({on,user,now,cfg}){
         <span style={{marginLeft:'auto',fontWeight:800}}>{$f(on.finalTotal||0)}</span>
       </div>
       <div style={{color:late?'#7a4a00':C.muted,fontSize:12.5,marginTop:3,fontWeight:late?700:500}}>
-        👤 {(on.customer||{}).name} · Ya está en cocina · {nr
+        👤 {(on.customer||{}).name} · {done?<b style={{color:C.red}}>✅ Ya entregado · falta confirmar el pago</b>:'Ya está en cocina'} · {nr
           ?`comprobante válido, falta que se refleje el depósito · marcó ${on.payNotReflectedBy||'—'}`
           :<>{late?`⏰ Toca volver a verificar el depósito (hace ${fmtLeft(left)})`:`vuelve a verificar en ${fmtLeft(left)}`} · marcó {on.payPendingBy||'—'}</>}
       </div>
@@ -2967,7 +3029,7 @@ function PendingPaymentRow({on,user,now,cfg}){
       <div style={{display:'flex',gap:8,marginTop:8,flexWrap:'wrap'}}>
         {proof&&<button onClick={()=>setView(true)} style={{flex:'1 1 100px',background:C.blueL,color:C.blue}}>🔍 Comprobante</button>}
         <button disabled={busy} onClick={()=>act(()=>confirmOnlinePayment(on,user))} style={{flex:'1 1 100px',background:C.green,color:'#fff'}}>✓ Pago confirmado</button>
-        {late&&<button disabled={busy} onClick={()=>act(()=>extendOnlinePayment(on,'payPendingUntil'))} style={{flex:'1 1 100px',background:C.amberL,color:C.amber}}>Esperar más</button>}
+        {late&&!done&&!nr&&<button disabled={busy} onClick={()=>act(()=>extendOnlinePayment(on,'payPendingUntil'))} style={{flex:'1 1 100px',background:C.amberL,color:C.amber}}>Esperar más</button>}
         <button disabled={busy} onClick={()=>{ if(confirm('¿Marcar que el depósito NO llegó? El pedido sigue su curso; cóbralo al entregar o habla con el cliente.')) act(()=>unpaidOnlinePayment(on,user)); }} style={{flex:'1 1 100px',background:C.redL,color:C.red}}>✗ No llegó</button>
       </div>
       {view&&proof&&<ProofViewer src={proof.image} onClose={()=>setView(false)}/>}
@@ -3033,14 +3095,14 @@ function OnlineOrderCard({on,user}){
       {on.note&&<div style={{background:'#fffbee',color:'#7a4a00',border:`1px solid ${C.amber}40`,borderRadius:8,padding:'6px 10px',fontSize:13,fontWeight:600,marginTop:8}}>🗒 {on.note}</div>}
 
       <div style={{borderTop:`1px dashed ${C.border}`,marginTop:10,paddingTop:8}}>
-        {lines.map((l,i)=>(
+        {mapGrouped(lines,(l,i)=>(
           <div key={i} style={{display:'flex',justifyContent:'space-between',gap:10,padding:'4px 0',fontSize:14}}>
             <div style={{flex:1,minWidth:0}}>
               <b>{l.qty}×</b> {l.posName.split(' — ')[0]}
               {l.kitchenNotes&&<div style={{color:'#7a4a00',fontSize:12.5,fontWeight:600}}>↳ {l.kitchenNotes}</div>}
               {l.extrasClean.map((e,k)=>(
                 <div key={k} style={{color:C.amber,fontSize:12.5,fontWeight:700}}>+ {e.name} <span style={{fontWeight:600}}>({$f(e.cost)} extra)</span></div>
-              ))}
+              ),{compact:true})}
               {!l.known&&<div style={{color:C.red,fontSize:12}}>⚠ No está en el menú del POS: entra como producto libre a {$f(l.posPrice)}</div>}
             </div>
             <div style={{whiteSpace:'nowrap',textAlign:'right'}}>
@@ -3348,7 +3410,7 @@ function PedidosEnLinea({user,onBack,onLogout}){
   const payReview=active.filter(o=>o.status==='awaiting_payment'&&o.payStatus==='review');
   const payWaiting=active.filter(o=>(o.status==='awaiting_payment'&&o.payStatus!=='review')||(o.status==='accepting'&&o.payStatus));
   const payPending=active.filter(o=>o.orderId&&(o.payStatus==='pending'||o.payStatus==='not_reflected'));
-  const tracking=active.filter(o=>!['pending','accepting','quality_check','awaiting_payment'].includes(o.status)).reverse();
+  const tracking=active.filter(o=>!['pending','accepting','quality_check','awaiting_payment','delivered'].includes(o.status)).reverse();
   const attention=pending.length+quality.length+payReview.length;
   return (
     <div style={{display:'flex',flexDirection:'column',minHeight:'100%',background:C.bg}}>
@@ -3447,7 +3509,8 @@ function MeseroApp({user,onLogout,onSwitchRole}) {
   const meseroNow=useNowTick(20000);
   const onlinePay=onlineActive.filter(o=>o.status==='awaiting_payment'&&o.payStatus==='review');
   // Pagos pendientes cuyo tiempo de verificación ya venció.
-  const onlinePayDue=onlineActive.filter(o=>o.orderId&&o.payStatus==='pending'&&(+o.payPendingUntil||0)<=meseroNow);
+  const onlinePayDue=onlineActive.filter(o=>o.orderId&&((o.payStatus==='pending'&&(+o.payPendingUntil||0)<=meseroNow)
+    ||(o.status==='delivered'&&['pending','not_reflected'].includes(o.payStatus))));
   const onlineAlert=onlinePending.length+onlineQuality.length+onlinePay.length+onlinePayDue.length;
   const paySeen=React.useRef(null);
   useEffect(()=>{
@@ -3647,7 +3710,7 @@ function MeseroApp({user,onLogout,onSwitchRole}) {
             <span style={{flex:1}}>
               <span style={{display:'block',color:'#7a4a00',fontSize:15}}>
                 {[onlinePay.length?(onlinePay.length===1?'1 comprobante por verificar':`${onlinePay.length} comprobantes por verificar`):'',
-                  onlinePayDue.length?(onlinePayDue.length===1?'1 pago pendiente por revisar':`${onlinePayDue.length} pagos pendientes por revisar`):''].filter(Boolean).join(' · ')}
+                  onlinePayDue.length?(onlinePayDue.length===1?'1 pago por confirmar':`${onlinePayDue.length} pagos por confirmar`):''].filter(Boolean).join(' · ')}
               </span>
               <span style={{display:'block',color:C.muted,fontSize:12.5,fontWeight:500}}>Transferencias de la app · toca para revisarlas</span>
             </span>
@@ -4510,7 +4573,7 @@ function OrderDetail({order,user,onBack,onLogout}) {
                   </div>
                 )}
                 <div style={{display:'grid',gap:7}}>
-                  {sentItems.map(it=>{
+                  {mapGrouped(sentItems,it=>{
                     const s=SITEM[it.status]||SITEM.pending;
                     const isCancelled=it.status==='cancelled';
                     return (
@@ -4533,6 +4596,7 @@ function OrderDetail({order,user,onBack,onLogout}) {
                             <div style={{display:'flex',alignItems:'center',gap:8,marginTop:6,flexWrap:'wrap'}}>
                               <Badge txt={s.txt} color={s.tc} bg={s.bg}/>
                               {it.edited&&<Badge txt="✏️ Modificado" color={C.blue} bg={C.blueL}/>}
+                            {it.groupName&&<Badge txt={'👤 '+it.groupName} color={groupColor(it.groupIdx)} bg={groupColor(it.groupIdx)+'18'}/>}
                               <span style={{color:'#c0bdb5',fontSize:11}}>{fmtT(it.addedAt)}</span>
                               {it.claimedBy&&<span style={{color:'#c0bdb5',fontSize:11}}>👨‍🍳 {it.claimedBy}</span>}
                             </div>
@@ -4695,7 +4759,12 @@ function OrderDetail({order,user,onBack,onLogout}) {
               <button onClick={()=>{ if(window.confirm('Este pedido ya está PAGADO por transferencia en la app. ¿Marcarlo como entregado y cerrarlo?')) closeOrder(); }} disabled={busy}
                 style={{flex:1,padding:'14px',background:C.green,color:'#fff',borderRadius:11,fontWeight:800,fontSize:14}}>{busy?'Cerrando…':'✅ Entregado (ya pagado)'}</button>
             )}
-            {!ord.prepaid&&ord.status==='open'&&activeItems.length>0&&!hasCart&&(
+            {!ord.prepaid&&!ord.pickedUp&&ord.saleType!=='domicilio'&&['pending','not_reflected'].includes(ord.transferStatus)&&activeItems.length>0&&!hasCart&&(
+              <button onClick={async()=>{ if(!window.confirm('¿Marcar como entregado? El pedido queda pendiente hasta que confirmes la transferencia en “Pedidos en línea”.')) return;
+                  try{ await store.collection('orders').doc(order.id).update({pickedUp:true,deliveryCompletedAt:FBts(),updatedAt:FBts()}); }catch(e){ alert(e.message); } }}
+                style={{flex:1,padding:'14px',background:C.blueL,color:C.blue,border:`1.5px solid ${C.blue}40`,borderRadius:11,fontWeight:800,fontSize:13.5}}>✅ Entregado (pago por confirmar)</button>
+            )}
+            {!ord.prepaid&&ord.status==='open'&&activeItems.length>0&&!hasCart&&!['pending','not_reflected'].includes(ord.transferStatus)&&(
               <button onClick={requestPayment} style={{flex:1,padding:'14px',background:C.purpleL,color:C.purple,border:`1.5px solid ${C.purple}30`,borderRadius:11,fontWeight:700,fontSize:14}}>💳 Pedir Cuenta</button>
             )}
             {!ord.prepaid&&ord.status==='payment_pending'&&!confirm&&(
@@ -5040,6 +5109,7 @@ function ItemDetailModal({item,order,onClose,onAdvance,busy}) {
             <span style={{fontSize:22}}>{sIcon}</span>
             <span style={{fontWeight:900,fontSize:19,color:C.text}}>{label}</span>
             {item.orderNumber&&<span style={{fontSize:13,color:C.muted,fontWeight:700}}>#{item.orderNumber}</span>}
+            {item.groupName&&<Badge txt={'👤 '+item.groupName} color={groupColor(item.groupIdx)} bg={groupColor(item.groupIdx)+'18'}/>}
             <div style={{flex:1}}/>
             <button onClick={onClose}
               style={{background:'#f1efe9',color:C.muted,borderRadius:9,padding:'7px 13px',fontSize:14,fontWeight:800,minHeight:40}}>Cerrar</button>
@@ -5557,7 +5627,7 @@ function CocinaApp({user,onLogout,onSwitchRole}) {
                 </div>
               )}
               <div style={{display:'grid',gap:8}}>
-                {tItems.map(it=>{
+                {mapGrouped(tItems,it=>{
                   const s=SITEM[it.status]||SITEM.pending;
                   const isPend=it.status==='pending';
                   const isCancelledIt=it.status==='cancelled';
@@ -5595,6 +5665,7 @@ function CocinaApp({user,onLogout,onSwitchRole}) {
                           <div style={{display:'flex',flexWrap:'wrap',gap:6,marginBottom:6}}>
                             <Badge txt={s.txt} color={s.tc} bg={s.bg}/>
                             {it.edited&&<Badge txt="✏️ Modificado" color={C.blue} bg={C.blueL}/>}
+                            {it.groupName&&<Badge txt={'👤 '+it.groupName} color={groupColor(it.groupIdx)} bg={groupColor(it.groupIdx)+'18'}/>}
                             <Badge txt={it.saleType==='domicilio'?'🛵 Dom':it.saleType==='mostrador'?'🏪 Mostr':'🍽️ Mesa'} color={it.saleType==='domicilio'?C.blue:it.saleType==='mostrador'?C.teal:C.green} bg={it.saleType==='domicilio'?C.blueL:it.saleType==='mostrador'?C.tealL:C.greenL}/>
                             <span style={{color:'#b0ada5',fontSize:11,alignSelf:'center'}}>⏱ {elapsed(it.addedAt)}</span>
                           </div>
@@ -6879,7 +6950,7 @@ function RepartidorApp({user,onLogout,onSwitchRole}) {
                   </div>
                 )}
                 <div style={{display:'grid',gap:7}}>
-                  {items.map(it=>{
+                  {mapGrouped(items,it=>{
                     const s=SITEM[it.status]||SITEM.pending;
                     return (
                       <div key={it.id} style={{background:C.card,border:`1px solid ${C.border}`,borderLeft:`4px solid ${s.dot}`,borderRadius:12,padding:'11px 14px'}}>
@@ -6976,6 +7047,11 @@ function RepartidorApp({user,onLogout,onSwitchRole}) {
               ✅ PAGADO por transferencia · NO cobres al entregar
             </div>
           )}
+          {!selOrder.prepaid&&selOrder.status!=='closed'&&['pending','not_reflected'].includes(selOrder.transferStatus)&&(
+            <div style={{width:'100%',padding:'12px 14px',background:C.blueL,color:C.blue,border:`2px solid ${C.blue}66`,borderRadius:11,fontWeight:800,fontSize:14.5,textAlign:'center'}}>
+              🧾 El cliente ya transfirió · NO cobres (el asesor confirma el pago)
+            </div>
+          )}
           {!selOrder.prepaid&&selOrder.status!=='closed'&&selOrder.transferStatus==='unpaid'&&(
             <div style={{width:'100%',padding:'10px 14px',background:C.redL,color:C.red,borderRadius:11,fontWeight:800,fontSize:14,textAlign:'center'}}>
               ⚠️ La transferencia no llegó: cobra al entregar
@@ -7002,7 +7078,7 @@ function RepartidorApp({user,onLogout,onSwitchRole}) {
                 style={{flex:1,padding:'14px',background:C.green,color:'#fff',borderRadius:11,fontWeight:800,fontSize:15,boxShadow:`0 3px 10px ${C.green}40`}}>
                 {busy?'Guardando…':'✅ Entregado'}
               </button>
-              {selOrder.status!=='closed'&&!selOrder.prepaid&&!repConfirm&&(
+              {selOrder.status!=='closed'&&!selOrder.prepaid&&!['pending','not_reflected'].includes(selOrder.transferStatus)&&!repConfirm&&(
                 <button onClick={()=>setRepConfirm(true)}
                   style={{flex:1,padding:'14px',background:C.purpleL,color:C.purple,border:`1.5px solid ${C.purple}30`,borderRadius:11,fontWeight:700,fontSize:14}}>
                   💳 Cobrar
@@ -7015,7 +7091,7 @@ function RepartidorApp({user,onLogout,onSwitchRole}) {
               <div style={{flex:1,textAlign:'center',padding:'10px',color:C.green,fontWeight:700,fontSize:14}}>
                 ✅ Entregado — {fmtT(selOrder.deliveryCompletedAt)}
               </div>
-              {selOrder.status!=='closed'&&!selOrder.prepaid&&!repConfirm&&(
+              {selOrder.status!=='closed'&&!selOrder.prepaid&&!['pending','not_reflected'].includes(selOrder.transferStatus)&&!repConfirm&&(
                 <button onClick={()=>setRepConfirm(true)}
                   style={{flex:1,padding:'14px',background:C.purpleL,color:C.purple,border:`1.5px solid ${C.purple}30`,borderRadius:11,fontWeight:700,fontSize:14}}>
                   💳 Cobrar
