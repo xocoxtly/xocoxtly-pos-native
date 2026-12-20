@@ -2168,12 +2168,14 @@ function MapsLink({loc,big}){
   );
 }
 
+// Último platillo especial conocido (lo usa resolveOnlineItems para cobrarlo con el precio del POS).
+let ONLINE_SPECIAL=null;
 function useOnlineConfig(){
   const [cfg,setCfg]=useState(ONLINE_DEFAULT_CFG);
   useEffect(()=>{
     if(!USE_FB||!db) return;
     const u=db.collection('config').doc(ONLINE_CFG_DOC).onSnapshot(
-      s=>setCfg({...ONLINE_DEFAULT_CFG,...(s.exists?s.data():{})}),
+      s=>{ const c={...ONLINE_DEFAULT_CFG,...(s.exists?s.data():{})}; ONLINE_SPECIAL=c.special||null; setCfg(c); },
       e=>console.warn('[Xocoxtly] config en línea:',e.message));
     return ()=>{ try{u();}catch(e){} };
   },[]);
@@ -2202,6 +2204,21 @@ function playOnlineOrderSound(){
 }
 
 // Reprecia cada renglón con el MENU de este POS.
+// ── Platillo especial (lo captura el asesor en Tienda; la app lo muestra debajo del aviso) ──
+const splitList=t=>String(t||'').split(/[,\n]+/).map(x=>x.trim()).filter(Boolean);
+function parseSpecialExtras(t){
+  // Un extra por renglón o separado por comas: "Aguacate 10", "Quesillo $10"
+  const ok=[], bad=[];
+  splitList(t).forEach(x=>{
+    const m=x.match(/^(.*?)[\s:=-]*\$?\s*(\d+(?:\.\d+)?)\s*(?:pesos)?$/i);
+    if(m&&m[1].trim()&&+m[2]>0) ok.push({name:m[1].trim().slice(0,40),cost:Math.min(ONLINE_MAX_EXTRA,+m[2])});
+    else bad.push(x);
+  });
+  return {ok,bad};
+}
+const specialToForm=sp=>({spActive:!!(sp&&sp.active), spName:sp?.name||'', spIng:(sp?.ingredients||[]).join(', '),
+  spPrice:sp?.price?String(sp.price):'', spExtras:(sp?.extras||[]).map(e=>`${e.name} ${e.cost}`).join('\n')});
+
 // Personalización que manda la app: elecciones, ingredientes quitados y extras con costo.
 // Tope por extra para que un dato raro no dispare el cobro; el asesor lo ve desglosado antes de aceptar.
 const ONLINE_MAX_EXTRA=50, ONLINE_MAX_EXTRAS=12;
@@ -2212,14 +2229,25 @@ function cleanOnlineExtras(l){
 }
 function onlineLineNotes(l){
   const choices=(Array.isArray(l.choices)?l.choices:[]).map(c=>c&&c.value?`${c.label}: ${c.value}`:'').filter(Boolean);
-  const removed=(Array.isArray(l.removed)?l.removed:[]).map(r=>'Sin '+String(r).toLowerCase());
-  return [...choices, ...removed, (l.note||'').trim()].filter(Boolean).join(' · ');
+  const lc=a=>(Array.isArray(a)?a:[]).map(x=>String(x).toLowerCase());
+  const joinY=a=>a.length>1?a.slice(0,-1).join(', ')+' y '+a[a.length-1]:a.join('');
+  let ingr=[];
+  if(Array.isArray(l.included)){
+    // Chilaquiles: "con todo" o los ingredientes que eligió el cliente
+    const inc=lc(l.included), rem=lc(l.removed);
+    if(l.conTodo) ingr=['CON TODO: '+joinY(inc)];
+    else ingr=[inc.length?'Con: '+joinY(inc):'Sin ingredientes', rem.length?'Sin: '+joinY(rem):''];
+  } else ingr=lc(l.removed).map(r=>'Sin '+r);
+  return [...choices, ...ingr, (l.note||'').trim()].filter(Boolean).join(' · ');
 }
 function resolveOnlineItems(on){
   return (on.items||[]).map(l=>{
-    const m=MENU_ITEM_BY_ID[l.itemId];
+    const sp=ONLINE_SPECIAL&&ONLINE_SPECIAL.id&&ONLINE_SPECIAL.id===l.itemId?ONLINE_SPECIAL:null;
+    const m=MENU_ITEM_BY_ID[l.itemId]||(sp?{p:+sp.price||0,name:sp.name,catName:'Platillo especial'}:null);
     const qty=Math.max(1,Math.min(30,parseInt(l.qty,10)||1));
-    const extras=cleanOnlineExtras(l);
+    let extras=cleanOnlineExtras(l);
+    // En el especial, el costo de cada extra sale de lo que capturó el asesor.
+    if(sp) extras=extras.map(e=>{ const c=(sp.extras||[]).find(x=>x.name===e.name); return c?{...e,cost:+c.cost||0}:e; });
     const extraCost=extras.reduce((s,e)=>s+e.cost,0);
     const posPrice=m?m.p:(+(l.basePrice??l.price)||0);
     const clientBase=+(l.basePrice??l.price)||0;
@@ -2545,11 +2573,15 @@ function OnlineTrackingRow({on,user}){
 }
 
 function OnlineStorePanel({cfg}){
-  const [form,setForm]=useState(cfg);
+  const [form,setForm]=useState(()=>({...cfg,...specialToForm(cfg.special)}));
   const [dirty,setDirty]=useState(false);
   const [saving,setSaving]=useState(false);
   const [q,setQ]=useState('');
-  useEffect(()=>{ if(!dirty) setForm(cfg); },[cfg]);
+  useEffect(()=>{ if(!dirty) setForm({...cfg,...specialToForm(cfg.special)}); },[cfg]);
+  const spIngredients=splitList(form.spIng);
+  const spExtras=parseSpecialExtras(form.spExtras);
+  const spPrice=parseFloat(form.spPrice)||0;
+  const spFilled=!!(form.spName||'').trim();
   const set=(k,v)=>{ setForm(f=>({...f,[k]:v})); setDirty(true); };
   const soldOut=cfg.soldOut||[];
   const nowM=new Date().getHours()*60+new Date().getMinutes();
@@ -2558,10 +2590,19 @@ function OnlineStorePanel({cfg}){
   const openNow=cfg.acceptingOrders&&inHours;
 
   const save=async()=>{
+    if(spFilled&&form.spActive&&!(spPrice>0)){ alert('Pon el precio del platillo especial.'); return; }
+    if(spExtras.bad.length&&!confirm(`Estos extras no tienen precio y no se guardarán:\n${spExtras.bad.join('\n')}\n\n¿Guardar de todos modos?`)) return;
     setSaving(true);
     try{
+      const prev=cfg.special||{};
+      const name=(form.spName||'').trim().slice(0,80);
+      // Si cambia el nombre es otro platillo: id nuevo (los carritos con el anterior lo pierden).
+      const special=name?{
+        active:!!form.spActive, name, id:prev.id&&prev.name===name?prev.id:'esp_'+Date.now().toString(36),
+        ingredients:spIngredients.slice(0,20).map(x=>(x.charAt(0).toUpperCase()+x.slice(1)).slice(0,40)), price:spPrice, extras:spExtras.ok.slice(0,ONLINE_MAX_EXTRAS),
+      }:null;
       await saveOnlineConfig({opensAt:form.opensAt,closesAt:form.closesAt,whatsapp:(form.whatsapp||'').trim(),
-        transferInfo:(form.transferInfo||'').trim(),notice:(form.notice||'').trim()});
+        transferInfo:(form.transferInfo||'').trim(),notice:(form.notice||'').trim(),special});
       setDirty(false);
     }catch(e){ alert('No se pudo guardar: '+e.message); }
     setSaving(false);
@@ -2619,6 +2660,33 @@ function OnlineStorePanel({cfg}){
         <textarea rows={3} value={form.transferInfo||''} onChange={e=>set('transferInfo',e.target.value)} placeholder={'Banco · CLABE · A nombre de'}/>
         <label style={olLbl}>AVISO EN LA APP (opcional)</label>
         <input value={form.notice||''} onChange={e=>set('notice',e.target.value)} placeholder="Ej. Hoy hay tacos de pastor 🌮" maxLength={140}/>
+
+        <div style={{marginTop:16,padding:'12px',borderRadius:12,background:'#fbfaf4',border:`1.5px dashed ${C.green}66`}}>
+          <div style={{display:'flex',alignItems:'center',justifyContent:'space-between',gap:8}}>
+            <span style={{fontWeight:800,fontSize:13,letterSpacing:.5,color:C.green}}>⭐ PLATILLO ESPECIAL</span>
+            <label style={{display:'flex',alignItems:'center',gap:6,fontSize:13,fontWeight:700,color:form.spActive?C.green:C.muted}}>
+              <input type="checkbox" checked={!!form.spActive} onChange={e=>set('spActive',e.target.checked)} style={{width:20,height:20}}/>
+              {form.spActive?'Visible en la app':'Oculto'}
+            </label>
+          </div>
+          <p style={{color:C.muted,fontSize:12,margin:'4px 0 0'}}>Aparece en la app debajo del aviso. Los ingredientes ya van incluidos en el precio y el cliente puede quitarlos.</p>
+          <label style={olLbl}>NOMBRE DEL PLATILLO</label>
+          <input value={form.spName||''} onChange={e=>set('spName',e.target.value)} placeholder="Ej. Enfrijoladas de cecina" maxLength={80}/>
+          <label style={olLbl}>INGREDIENTES (separados por coma)</label>
+          <textarea rows={2} value={form.spIng||''} onChange={e=>set('spIng',e.target.value)} placeholder="Ej. cecina, frijoles, crema, queso, cebolla"/>
+          {spIngredients.length>0&&<div style={{display:'flex',flexWrap:'wrap',gap:5,marginTop:6}}>{spIngredients.map((x,i)=><span key={i} style={{background:C.greenL,color:C.green,borderRadius:20,padding:'3px 9px',fontSize:12,fontWeight:600}}>{x}</span>)}</div>}
+          <label style={olLbl}>PRECIO ($)</label>
+          <input value={form.spPrice||''} onChange={e=>set('spPrice',e.target.value.replace(/[^0-9.]/g,''))} placeholder="Ej. 95" inputMode="decimal"/>
+          <label style={olLbl}>EXTRAS CON COSTO (opcional · uno por renglón: nombre y precio)</label>
+          <textarea rows={3} value={form.spExtras||''} onChange={e=>set('spExtras',e.target.value)} placeholder={'Aguacate 10\nQuesillo 10\nHuevo 10'}/>
+          {spExtras.ok.length>0&&<div style={{display:'flex',flexWrap:'wrap',gap:5,marginTop:6}}>{spExtras.ok.map((x,i)=><span key={i} style={{background:C.amberL,color:C.amber,borderRadius:20,padding:'3px 9px',fontSize:12,fontWeight:700}}>+ {x.name} {$f(x.cost)}</span>)}</div>}
+          {spExtras.bad.length>0&&<p style={{color:C.red,fontSize:12,marginTop:6}}>Sin precio: {spExtras.bad.join(', ')}</p>}
+          {spFilled&&(
+            <button onClick={()=>{ set('spName',''); set('spIng',''); set('spPrice',''); set('spExtras',''); set('spActive',false); }}
+              style={{marginTop:10,padding:'6px 10px',minHeight:34,fontSize:12.5,background:C.redL,color:C.red}}>Quitar platillo especial</button>
+          )}
+        </div>
+
         <button onClick={save} disabled={!dirty||saving} style={{width:'100%',marginTop:12,background:C.green,color:'#fff'}}>{saving?'Guardando…':dirty?'Guardar cambios':'Guardado ✓'}</button>
       </div>
 
