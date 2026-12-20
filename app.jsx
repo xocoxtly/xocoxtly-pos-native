@@ -2590,7 +2590,8 @@ function OnlineStorePanel({cfg}){
   const openNow=cfg.acceptingOrders&&inHours;
 
   const save=async()=>{
-    if(spFilled&&form.spActive&&!(spPrice>0)){ alert('Pon el precio del platillo especial.'); return; }
+    if(spFilled&&!(spPrice>0)){ alert('Pon el precio del platillo especial; sin precio no aparece en la app.'); return; }
+    if(spFilled&&!form.spActive&&!confirm('El platillo especial está marcado como OCULTO y no aparecerá en la app.\n\n¿Guardarlo oculto?')) return;
     if(spExtras.bad.length&&!confirm(`Estos extras no tienen precio y no se guardarán:\n${spExtras.bad.join('\n')}\n\n¿Guardar de todos modos?`)) return;
     setSaving(true);
     try{
@@ -2670,8 +2671,12 @@ function OnlineStorePanel({cfg}){
             </label>
           </div>
           <p style={{color:C.muted,fontSize:12,margin:'4px 0 0'}}>Aparece en la app debajo del aviso. Los ingredientes ya van incluidos en el precio y el cliente puede quitarlos.</p>
+          {(()=>{ const sp=cfg.special; const live=!!(sp&&sp.active&&sp.name&&+sp.price>0);
+            return <div style={{marginTop:8,padding:'7px 10px',borderRadius:9,fontSize:12.5,fontWeight:700,background:live?C.greenL:C.grayL,color:live?C.green:C.muted}}>
+              {live?`🟢 En la app ahora: ${sp.name} · ${$f(sp.price)}`:sp&&sp.name?`⚪ Guardado pero oculto: ${sp.name}${+sp.price>0?'':' (sin precio)'}`:'⚪ Sin platillo especial en la app'}
+            </div>; })()}
           <label style={olLbl}>NOMBRE DEL PLATILLO</label>
-          <input value={form.spName||''} onChange={e=>set('spName',e.target.value)} placeholder="Ej. Enfrijoladas de cecina" maxLength={80}/>
+          <input value={form.spName||''} onChange={e=>{ const v=e.target.value; if(!(form.spName||'').trim()&&v.trim()) set('spActive',true); set('spName',v); }} placeholder="Ej. Enfrijoladas de cecina" maxLength={80}/>
           <label style={olLbl}>INGREDIENTES (separados por coma)</label>
           <textarea rows={2} value={form.spIng||''} onChange={e=>set('spIng',e.target.value)} placeholder="Ej. cecina, frijoles, crema, queso, cebolla"/>
           {spIngredients.length>0&&<div style={{display:'flex',flexWrap:'wrap',gap:5,marginTop:6}}>{spIngredients.map((x,i)=><span key={i} style={{background:C.greenL,color:C.green,borderRadius:20,padding:'3px 9px',fontSize:12,fontWeight:600}}>{x}</span>)}</div>}
