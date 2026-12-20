@@ -1,6 +1,7 @@
 {
-  "name": "Xocoxtly — Sistema de Pedidos",
-  "short_name": "Xocoxtly",
+  "name": "XocoxtlyPos",
+  "short_name": "XocoxtlyPos",
+  "id": "/",
   "description": "Sistema POS de Xocoxtly — Sabor, Tradición y Calidad",
   "start_url": "/",
   "display": "standalone",

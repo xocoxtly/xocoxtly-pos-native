@@ -13,7 +13,7 @@
 //   librerias de CDN (react, firebase, jspdf) → cache-first (URLs versionadas)
 //   Firestore / FCM / cualquier API         → SIN interceptar (streams de larga vida)
 
-const VERSION      = 'v7';
+const VERSION      = 'v8';
 const SHELL_CACHE  = 'xocoxtly-shell-' + VERSION;
 const ASSET_CACHE  = 'xocoxtly-assets-' + VERSION;
 const VENDOR_CACHE = 'xocoxtly-vendor-' + VERSION;
@@ -110,6 +110,7 @@ self.addEventListener('fetch', e => {
   try { url = new URL(req.url); } catch (_) { return; }
 
   if (isBypass(url)) return;                       // Firestore y APIs: pasar de largo
+  if (url.origin === self.location.origin && url.pathname === '/version.json') return;   // siempre de la red
   if (url.protocol !== 'http:' && url.protocol !== 'https:') return;
 
   // Documento HTML: siempre red primero para no servir un deploy viejo.

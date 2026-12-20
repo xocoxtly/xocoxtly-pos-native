@@ -26,6 +26,15 @@ const SRC_JSX = resolve(root, 'app.jsx');
 const TEMPLATE = resolve(root, 'index.template.html');
 const OUT_HTML = resolve(root, 'index.html');
 
+// Identificador de compilación: el aviso de "nueva versión" compara este valor con /version.json.
+import { createHash } from 'node:crypto';
+function stamp(js, html){
+  const id = createHash('sha256').update(js).digest('hex').slice(0, 12);
+  writeFileSync(resolve(root, 'version.json'), JSON.stringify({ build: id, builtAt: new Date().toISOString() }) + '\n');
+  return html.replace('<!--BUILD_ID-->', () => `<script>window.__BUILD__=${JSON.stringify(id)};</script>`);
+}
+
+
 const ESBUILD_OPTS = {
   entryPoints: [SRC_JSX],
   bundle: false,
@@ -67,7 +76,7 @@ function assemble(compiledJs) {
 async function buildOnce() {
   const t0 = Date.now();
   const js = await compile();
-  const html = assemble(js);
+  const html = stamp(js, assemble(js));
   writeFileSync(OUT_HTML, html);
   const ms = Date.now() - t0;
   const kb = (Buffer.byteLength(js) / 1024).toFixed(1);

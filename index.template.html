@@ -9,12 +9,13 @@
 <meta http-equiv="Cache-Control" content="no-cache, no-store, must-revalidate">
 <meta http-equiv="Pragma" content="no-cache">
 <meta http-equiv="Expires" content="0">
-<title>Xocoxtly · POS</title>
+<title>XocoxtlyPos</title>
+  <meta name="application-name" content="XocoxtlyPos"/>
 
   <!-- PWA -->
   <link rel="manifest" href="/manifest.json"/>
   <meta name="theme-color" content="#0b2d35"/>
-  <meta name="apple-mobile-web-app-title" content="Xocoxtly"/>
+  <meta name="apple-mobile-web-app-title" content="XocoxtlyPos"/>
   <link rel="apple-touch-icon" href="/apple-touch-icon.png"/>
   <link rel="icon" type="image/png" sizes="192x192" href="/icon-192.png"/>
 <script src="https://www.gstatic.com/firebasejs/10.7.1/firebase-app-compat.js"></script>
@@ -69,7 +70,37 @@ textarea{resize:none;line-height:1.6;min-height:48px}
 <div id="root"></div>
 
 
+<!--BUILD_ID-->
 <!--APP_BUNDLE-->
+<script>
+/* Aviso de nueva versión: cada pocos minutos (y al volver a la app) compara la compilación
+   que está corriendo (window.__BUILD__) con /version.json del servidor. Si cambió, muestra
+   un aviso; no recarga solo para no interrumpir a nadie a la mitad de algo. */
+(function(){
+  var shown=false;
+  function check(){
+    if(shown||!window.__BUILD__||document.visibilityState==='hidden') return;
+    fetch('/version.json?t='+Date.now(),{cache:'no-store'}).then(function(r){return r.ok?r.json():null;}).then(function(v){
+      if(!v||!v.build||v.build===window.__BUILD__||shown) return;
+      shown=true;
+      var b=document.createElement('div');
+      b.setAttribute('role','status');
+      b.style.cssText='position:fixed;left:50%;transform:translateX(-50%);bottom:calc(16px + env(safe-area-inset-bottom));z-index:9999;width:calc(100% - 24px);max-width:520px;display:flex;align-items:center;gap:10px;padding:12px 12px 12px 16px;border-radius:16px;background:#141414;color:#fff;font:600 14.5px system-ui,sans-serif;box-shadow:0 10px 30px rgba(0,0,0,.3)';
+      b.innerHTML='<span style="flex:1">Hay una nueva versión del POS. Actualiza cuando termines lo que estás haciendo.</span>';
+      var u=document.createElement('button');
+      u.textContent='Actualizar';
+      u.style.cssText='border:0;border-radius:12px;padding:10px 16px;min-height:44px;background:#a6c94f;color:#141414;font:700 14.5px system-ui,sans-serif;cursor:pointer';
+      u.onclick=function(){ location.reload(); };
+      b.appendChild(u); document.body.appendChild(b);
+    }).catch(function(){});
+  }
+  setInterval(check,3*60*1000);
+  document.addEventListener('visibilitychange',function(){ if(document.visibilityState==='visible') check(); });
+  window.addEventListener('online',check);
+  setTimeout(check,15000);
+})();
+</script>
+
   <!-- Firebase Messaging SDK + PWA install prompt + Service Worker (consolidated) -->
   <script>
     // Capture install prompt for manual trigger
