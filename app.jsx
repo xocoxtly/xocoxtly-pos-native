@@ -2125,11 +2125,15 @@ function ClosedOrderDetail({order,user,onBack,onLogout}) {
 const ONLINE_COL = 'online_orders';
 const ONLINE_CFG_DOC = 'online_store';
 // TEMPORAL PRUEBAS: horario 00:00–23:59. Regresar a opensAt:'08:00', closesAt:'16:00' antes de publicar.
-const ONLINE_DEFAULT_CFG = {acceptingOrders:true, opensAt:'00:00', closesAt:'23:59', whatsapp:'', transferInfo:'', notice:'', soldOut:[]};
+const ONLINE_DEFAULT_CFG = {acceptingOrders:true, opensAt:'00:00', closesAt:'23:59', whatsapp:'', transferInfo:'', notice:'', soldOut:[],
+  bankName:'', clabe:'', bankHolder:'', payWindowMin:15};
+const ONLINE_PAY_WINDOW_DEFAULT = 15;   // minutos para pagar / para volver a verificar un pago pendiente
+let ONLINE_SPECIAL_CFG = null;          // última config conocida (la usa payWindowMs)
 const ONLINE_HIDDEN_CATS = ['plasticos','producto_libre'];   // el cliente no los ve
 const ONLINE_ST = {
   pending:    {txt:'Nuevo',          c:C.red,    bg:C.redL},
   accepting:  {txt:'Aceptándose',    c:C.amber,  bg:C.amberL},
+  awaiting_payment:{txt:'Esperando pago', c:C.amber, bg:C.amberL},
   accepted:   {txt:'Aceptado',       c:C.blue,   bg:C.blueL},
   preparing:  {txt:'En cocina',      c:C.amber,  bg:C.amberL},
   quality_check:{txt:'Revisión de calidad', c:C.purple, bg:C.purpleL},
@@ -2175,7 +2179,7 @@ function useOnlineConfig(){
   useEffect(()=>{
     if(!USE_FB||!db) return;
     const u=db.collection('config').doc(ONLINE_CFG_DOC).onSnapshot(
-      s=>{ const c={...ONLINE_DEFAULT_CFG,...(s.exists?s.data():{})}; ONLINE_SPECIAL=c.special||null; setCfg(c); },
+      s=>{ const c={...ONLINE_DEFAULT_CFG,...(s.exists?s.data():{})}; ONLINE_SPECIAL=c.special||null; ONLINE_SPECIAL_CFG=c; setCfg(c); },
       e=>console.warn('[Xocoxtly] config en línea:',e.message));
     return ()=>{ try{u();}catch(e){} };
   },[]);
@@ -2364,26 +2368,97 @@ function onlineStatusFrom(ord, items){
   return 'accepted';
 }
 
-async function acceptOnlineOrder(on, {deliveryCost, ivaApplied}, user){
-  if(!USE_FB||!db) throw new Error('Los pedidos en línea requieren Firebase.');
-  const onRef=db.collection(ONLINE_COL).doc(on.id);
-  // Candado: dos asesores no pueden aceptar el mismo pedido.
+// Candado: dos asesores no pueden mover el mismo pedido a la vez.
+async function lockOnlineOrder(onRef, fromStatus, user){
   await db.runTransaction(async tx=>{
     const s=await tx.get(onRef);
     if(!s.exists) throw new Error('Este pedido ya no existe.');
     const st=s.data().status;
-    if(st!=='pending') throw new Error(st==='accepting'?'Otro dispositivo lo está aceptando.':`Este pedido ya fue atendido (${(ONLINE_ST[st]||{}).txt||st}).`);
+    if(st!==fromStatus) throw new Error(st==='accepting'?'Otro dispositivo lo está atendiendo.':`Este pedido ya fue atendido (${(ONLINE_ST[st]||{}).txt||st}).`);
     tx.update(onRef,{status:'accepting',acceptingBy:user.name,updatedAt:FBts()});
   });
+}
+function onlineTotals(on,{deliveryCost,ivaApplied}){
+  const isDel=on.type==='delivery';
+  const lines=resolveOnlineItems(on);
+  const units=lines.reduce((s,l)=>s+l.qty,0);
+  if(!units) throw new Error('El pedido no tiene productos.');
+  if(units>400) throw new Error('El pedido tiene demasiados productos para aceptarlo de una vez.');
+  const sub=lines.reduce((s,l)=>s+l.unitPrice*l.qty,0);
+  const env=isDel?(parseFloat(deliveryCost)||0):0;
+  const iva=ivaApplied?Math.round((sub+env)*IVA_RATE*100)/100:0;
+  return {lines,sub,env,iva,total:Math.round((sub+env+iva)*100)/100};
+}
+const payWindowMs=cfg=>Math.max(1,Math.min(180,+((cfg||ONLINE_SPECIAL_CFG||{}).payWindowMin)||ONLINE_PAY_WINDOW_DEFAULT))*60000;
+
+// Aceptar: en efectivo pasa directo a cocina. Con transferencia, el pedido espera el pago:
+// se fija el total (para que el cliente sepa cuánto transferir) y entra a cocina hasta que
+// el asesor confirma el pago o lo marca como pendiente.
+async function acceptOnlineOrder(on, {deliveryCost, ivaApplied}, user){
+  if(!USE_FB||!db) throw new Error('Los pedidos en línea requieren Firebase.');
+  const onRef=db.collection(ONLINE_COL).doc(on.id);
+  await lockOnlineOrder(onRef,'pending',user);
   try{
+    const t=onlineTotals(on,{deliveryCost,ivaApplied});
+    if((on.payment||{}).method==='transferencia'){
+      await onRef.update({
+        status:'awaiting_payment', payStatus:'awaiting', payDeadline:Date.now()+payWindowMs(),
+        deliveryCost:t.env, ivaApplied:!!ivaApplied, finalSubtotal:t.sub, finalTotal:t.total,
+        acceptedBy:user.name, acceptedAt:FBts(), acceptingBy:'', updatedAt:FBts(),
+      });
+      return {awaitingPayment:true};
+    }
+    return await createOnlineKitchenOrder(on,{deliveryCost,ivaApplied},user,{acceptedBy:user.name, acceptedAt:FBts()});
+  }catch(e){
+    // Si algo falla, el pedido vuelve a la bandeja para que se pueda reintentar.
+    await onRef.update({status:'pending',acceptingBy:'',updatedAt:FBts()}).catch(()=>{});
+    throw e;
+  }
+}
+
+// Manda a cocina un pedido de pago por transferencia: al confirmar el pago o al dejarlo pendiente.
+async function sendPaidOnlineToKitchen(on, user, payPatch){
+  const onRef=db.collection(ONLINE_COL).doc(on.id);
+  await lockOnlineOrder(onRef,'awaiting_payment',user);
+  try{
+    return await createOnlineKitchenOrder(on,{deliveryCost:on.deliveryCost,ivaApplied:on.ivaApplied},user,payPatch);
+  }catch(e){
+    await onRef.update({status:'awaiting_payment',acceptingBy:'',updatedAt:FBts()}).catch(()=>{});
+    throw e;
+  }
+}
+async function confirmOnlinePayment(on, user){
+  const patch={payStatus:'confirmed', payConfirmedBy:user.name, payConfirmedAt:FBts()};
+  if(on.orderId){   // ya estaba en cocina con pago pendiente
+    await db.collection(ONLINE_COL).doc(on.id).update({...patch,updatedAt:FBts()});
+    await db.collection('orders').doc(on.orderId).update({transferStatus:'confirmed',updatedAt:FBts()}).catch(()=>{});
+    return;
+  }
+  await sendPaidOnlineToKitchen(on,user,patch);
+}
+async function pendingOnlinePayment(on, user){
+  await sendPaidOnlineToKitchen(on,user,{payStatus:'pending', payPendingBy:user.name, payPendingUntil:Date.now()+payWindowMs()});
+}
+async function mismatchOnlinePayment(on, reason, user){
+  await db.collection(ONLINE_COL).doc(on.id).update({payStatus:'mismatch', payMismatchReason:reason, payMismatchBy:user.name,
+    payDeadline:Date.now()+payWindowMs(), updatedAt:FBts()});
+}
+async function extendOnlinePayment(on, field){
+  await db.collection(ONLINE_COL).doc(on.id).update({[field]:Date.now()+payWindowMs(),updatedAt:FBts()});
+}
+async function unpaidOnlinePayment(on, user){
+  await db.collection(ONLINE_COL).doc(on.id).update({payStatus:'unpaid', payUnpaidBy:user.name, updatedAt:FBts()});
+  if(on.orderId) await db.collection('orders').doc(on.orderId).update({transferStatus:'unpaid',updatedAt:FBts()}).catch(()=>{});
+}
+async function cancelUnpaidOnlineOrder(on, user){
+  await db.collection(ONLINE_COL).doc(on.id).update({status:'cancelled', active:false, rejectReason:'No recibimos tu pago a tiempo', rejectedBy:user.name, updatedAt:FBts()});
+}
+
+async function createOnlineKitchenOrder(on, {deliveryCost, ivaApplied}, user, onPatch){
+  const onRef=db.collection(ONLINE_COL).doc(on.id);
+  {
     const isDel=on.type==='delivery';
-    const lines=resolveOnlineItems(on);
-    const units=lines.reduce((s,l)=>s+l.qty,0);
-    if(!units) throw new Error('El pedido no tiene productos.');
-    if(units>400) throw new Error('El pedido tiene demasiados productos para aceptarlo de una vez.');
-    const sub=lines.reduce((s,l)=>s+l.unitPrice*l.qty,0);
-    const env=isDel?(parseFloat(deliveryCost)||0):0;
-    const iva=ivaApplied?Math.round((sub+env)*IVA_RATE*100)/100:0;
+    const {lines,sub,env,iva}=onlineTotals(on,{deliveryCost,ivaApplied});
     const orderNum=await getNextOrderNumber();
     const cust=on.customer||{}, pay=on.payment||{};
     const tableNumber='App-'+on.code;
@@ -2392,7 +2467,9 @@ async function acceptOnlineOrder(on, {deliveryCost, ivaApplied}, user){
     const orderNote=[
       '🌐 App '+on.code,
       cust.phone?'📞 '+cust.phone:'',
-      pay.method==='transferencia'?'Paga por transferencia':'Paga en efectivo',
+      pay.method==='transferencia'
+        ?(onPatch.payStatus==='confirmed'?'Transferencia CONFIRMADA':'Transferencia PENDIENTE de verificar')
+        :'Paga en efectivo',
       on.invoice?'Requiere factura':'',
       on.scheduledTime?'Lo pidió para las '+on.scheduledTime:'',
       on.note||'',
@@ -2407,6 +2484,8 @@ async function acceptOnlineOrder(on, {deliveryCost, ivaApplied}, user){
       deliveryCost:env, deliveryTime:on.scheduledTime||'', orderNote,   // solo si el cliente programó hora
       ivaApplied:!!ivaApplied, iva,
       channel:'app', onlineOrderId:on.id, onlineCode:on.code, clientPhone:cust.phone||'',
+      onlinePayMethod:pay.method||'efectivo',
+      ...(pay.method==='transferencia'?{transferStatus:onPatch.payStatus||'pending'}:{}),
       itemsReady:false, createdAt:FBts(), updatedAt:FBts(),
     };
     if(pay.method==='efectivo'&&+pay.cashAmount>0) orderData.billeteCliente=+pay.cashAmount;
@@ -2427,14 +2506,10 @@ async function acceptOnlineOrder(on, {deliveryCost, ivaApplied}, user){
       status:'accepted', orderId:orderRef.id, orderNumber:orderNum,
       deliveryCost:env, ivaApplied:!!ivaApplied,
       finalSubtotal:sub, finalTotal:Math.round((sub+env+iva)*100)/100,
-      acceptedBy:user.name, acceptedAt:FBts(), updatedAt:FBts(),
+      acceptingBy:'', updatedAt:FBts(), ...onPatch,
     });
     await batch.commit();
     return {orderId:orderRef.id, orderNumber:orderNum};
-  }catch(e){
-    // Si algo falla, el pedido vuelve a la bandeja para que se pueda reintentar.
-    await onRef.update({status:'pending',acceptingBy:'',updatedAt:FBts()}).catch(()=>{});
-    throw e;
   }
 }
 
@@ -2483,6 +2558,292 @@ function OnlineOrderSync(){
 
 const olLbl={display:'block',color:C.muted,fontSize:11,fontWeight:700,letterSpacing:.5,margin:'10px 0 6px'};
 
+/* ═══ PAGO POR TRANSFERENCIA ═══════════════════════════════════════════════
+   El cliente sube su comprobante (imagen comprimida) a payment_proofs/{id}.
+   El POS lo lee con OCR (Tesseract.js, se descarga la primera vez) y saca los
+   datos de rastreo para copiarlos. El asesor decide:
+     ✓ Pago confirmado → a cocina · 🕓 Pago pendiente → a cocina y se vuelve a
+     verificar en N min · ✗ No coincide → el cliente sube otro comprobante.     */
+const PROOF_COL='payment_proofs';
+const transferConcept=on=>`Pago de ${on.code}`;
+const ONLINE_MISMATCH_REASONS=['El monto no coincide','No vemos el depósito en la cuenta','El comprobante no se lee bien','El concepto o la cuenta no coinciden'];
+function useNowTick(ms=15000){
+  const [n,setN]=useState(Date.now());
+  useEffect(()=>{ const t=setInterval(()=>setN(Date.now()),ms); return ()=>clearInterval(t); },[ms]);
+  return n;
+}
+const fmtLeft=ms=>{ const m=Math.max(1,Math.round(Math.abs(ms)/60000)); return m+' min'; };
+async function copyText(t){
+  try{ await navigator.clipboard.writeText(t); return true; }
+  catch(e){
+    const ta=document.createElement('textarea'); ta.value=t; ta.style.position='fixed'; ta.style.opacity='0';
+    document.body.appendChild(ta); ta.select(); let ok=false; try{ ok=document.execCommand('copy'); }catch(_){}
+    ta.remove(); return ok;
+  }
+}
+function CopyChip({label,value,tone}){
+  const [ok,setOk]=useState(false);
+  const col=tone==='bad'?C.red:tone==='good'?C.green:C.text;
+  return (
+    <button onClick={async()=>{ if(await copyText(value)){ setOk(true); setTimeout(()=>setOk(false),1400); } }}
+      title="Copiar" style={{display:'flex',alignItems:'center',gap:8,width:'100%',textAlign:'left',background:'#fff',border:`1.5px solid ${tone==='bad'?C.red+'66':tone==='good'?C.green+'55':C.border}`,borderRadius:10,padding:'7px 10px',minHeight:46,marginTop:6}}>
+      <span style={{flex:1,minWidth:0}}>
+        <span style={{display:'block',fontSize:10.5,fontWeight:800,letterSpacing:.5,color:C.muted}}>{label}</span>
+        <span style={{display:'block',fontSize:14.5,fontWeight:700,color:col,fontFamily:/\d{6,}|[A-Z0-9]{10,}/.test(value)?'ui-monospace,Menlo,Consolas,monospace':'inherit',overflowWrap:'anywhere'}}>{value}</span>
+      </span>
+      <span style={{fontSize:12,fontWeight:800,color:ok?C.green:C.blue,whiteSpace:'nowrap'}}>{ok?'✓ Copiado':'📋 Copiar'}</span>
+    </button>
+  );
+}
+
+// ── Lectura de comprobantes (OCR) ──
+const TESSERACT_URL='https://cdn.jsdelivr.net/npm/tesseract.js@5/dist/tesseract.min.js';
+let _ocrWorker=null;
+function loadScriptOnce(src){
+  return new Promise((res,rej)=>{
+    if(document.querySelector(`script[src="${src}"]`)){ if(window.Tesseract) return res(); }
+    const el=document.createElement('script'); el.src=src; el.async=true;
+    el.onload=()=>res(); el.onerror=()=>rej(new Error('No se pudo descargar el lector de comprobantes (revisa el internet).'));
+    document.head.appendChild(el);
+  });
+}
+async function ocrImage(dataUrl){
+  if(!window.Tesseract) await loadScriptOnce(TESSERACT_URL);
+  if(!_ocrWorker) _ocrWorker=window.Tesseract.createWorker('spa');
+  const w=await _ocrWorker;
+  const r=await w.recognize(dataUrl);
+  return (r&&r.data&&r.data.text)||'';
+}
+const BANKS=['BBVA','Bancomer','Banorte','Santander','Banamex','Citibanamex','HSBC','Scotiabank','Inbursa','Banco Azteca','Azteca','BanCoppel','Coppel','Nu México','Nu','Spin by OXXO','Spin','Mercado Pago','STP','Hey Banco','Banregio','Afirme','Albo','Klar','Stori','Bajío','BanBajío','Banjército','Bienestar','Multiva','Monex','Openbank','Ualá','Cuenca','Fondeadora','Vexi','Didi','Revolut'];
+const norm=t=>t.normalize('NFD').replace(/[\u0300-\u036f]/g,'').toLowerCase();
+// Saca los datos útiles para rastrear la transferencia. Pensado para capturas de apps
+// bancarias mexicanas (SPEI): clave de rastreo, referencia, monto, fecha, cuentas, folio…
+function parseTransferReceipt(text, expected={}){
+  const raw=String(text||'').replace(/\r/g,'');
+  const lines=raw.split('\n').map(l=>l.replace(/[|]/g,' ').replace(/\s+/g,' ').trim()).filter(Boolean);
+  const nl=lines.map(norm);
+  const out=[]; const seen=new Set();
+  const add=(key,label,value,tone)=>{ value=String(value||'').trim().replace(/[.,;:]+$/,''); if(!value||seen.has(key)) return; seen.add(key); out.push({key,label,value,tone}); };
+  // Valor en la misma línea después de la etiqueta, o en la línea siguiente.
+  const after=(re,valRe)=>{
+    for(let i=0;i<nl.length;i++){
+      const m=nl[i].match(re); if(!m) continue;
+      const rest=lines[i].slice(m.index+m[0].length).replace(/^[\s:#.\-]+/,'');
+      const cands=[rest,lines[i+1]||'',lines[i+2]||''];
+      for(const c of cands){ const v=c.match(valRe); if(v) return v[1]||v[0]; }
+    }
+    return null;
+  };
+  const rastreo=after(/clave\s*de\s*rastreo|rastreo|tracking/, /\b([A-Z0-9]{8,30})\b/i);
+  if(rastreo) add('rastreo','CLAVE DE RASTREO',rastreo.toUpperCase());
+  const ref=after(/referencia(\s*numerica)?|ref\.?\s*num/, /\b(\d{1,10})\b/);
+  if(ref) add('referencia','REFERENCIA NUMÉRICA',ref);
+  const folio=after(/folio|numero\s*de\s*operacion|no\.?\s*de\s*operacion|autorizacion|clave\s*de\s*operacion|id\s*de\s*operacion/, /\b([A-Z0-9-]{4,30})\b/i);
+  if(folio&&folio!==rastreo&&folio!==ref) add('folio','FOLIO / OPERACIÓN',folio);
+  // Monto: el que está junto a importe/monto/total o el mayor con centavos.
+  const amounts=[];
+  lines.forEach((l,i)=>{ (l.match(/\$\s?\d{1,3}(?:[,\s]\d{3})*(?:\.\d{2})?|\b\d{1,3}(?:,\d{3})*\.\d{2}\b/g)||[]).forEach(a=>{
+    const v=parseFloat(a.replace(/[$,\s]/g,'')); if(v>0&&v<1e6) amounts.push({v,lab:/importe|monto|cantidad|total|enviaste|transferiste/.test(nl[i])||/importe|monto|cantidad|total/.test(nl[i-1]||'')});
+  }); });
+  const amt=(amounts.find(a=>a.lab)||amounts.sort((a,b)=>b.v-a.v)[0]);
+  if(amt){
+    const exp=+expected.total||0;
+    add('monto','MONTO',amt.v.toFixed(2), exp? (Math.abs(amt.v-exp)<0.5?'good':'bad') : undefined);
+  }
+  const fecha=raw.match(/\b(\d{1,2}[\/.-]\d{1,2}[\/.-]\d{2,4}|\d{1,2}\s*(?:de\s*)?(?:ene|feb|mar|abr|may|jun|jul|ago|sep|oct|nov|dic)[a-z]*\.?\s*(?:de\s*)?\d{2,4})\b/i);
+  const hora=raw.match(/\b(\d{1,2}:\d{2}(?::\d{2})?\s*(?:[ap]\.?\s*m\.?|hrs?)?)/i);
+  if(fecha||hora) add('fecha','FECHA Y HORA',[fecha&&fecha[1],hora&&hora[1]].filter(Boolean).join(' · '));
+  const clabes=[...new Set((raw.replace(/(\d)\s(?=\d)/g,'$1').match(/\b\d{18}\b/g)||[]))];
+  const masked=raw.match(/(?:\*{2,}|x{2,}|•{2,})\s?(\d{3,4})/i);
+  const cuentaDest=after(/cuenta\s*(destino|beneficiari)|clabe|a\s*la\s*cuenta|cuenta\s*de\s*destino|para\b/, /((?:\*{2,}|x{2,}|•{2,})?\s?\d{4,18})/i);
+  if(clabes[0]) add('cuenta','CUENTA / CLABE',clabes[0], expected.clabe?(clabes.includes(expected.clabe)?'good':undefined):undefined);
+  else if(cuentaDest) add('cuenta','CUENTA DESTINO',cuentaDest);
+  else if(masked) add('cuenta','CUENTA (TERMINACIÓN)','…'+masked[1]);
+  const conc=after(/concepto|motivo|descripcion/, /(.{2,60})/);
+  if(conc){
+    const okC=expected.code&&norm(conc).includes(norm(expected.code));
+    add('concepto','CONCEPTO',conc, expected.code?(okC?'good':'bad'):undefined);
+  }
+  const benef=after(/beneficiario|destinatario|nombre\s*del\s*beneficiario|enviado\s*a|para:|^para$/, /([A-Za-zÁÉÍÓÚÑáéíóúñ .]{4,60})/);
+  if(benef) add('beneficiario','BENEFICIARIO',benef);
+  const ord=after(/ordenante|remitente|de\s*la\s*cuenta|enviado\s*por|origen/, /([A-Za-zÁÉÍÓÚÑáéíóúñ .]{4,60})/);
+  if(ord) add('ordenante','ORDENANTE',ord);
+  const banks=BANKS.filter(b=>new RegExp('\\b'+b.replace(/ /g,'\\s*')+'\\b','i').test(raw));
+  if(banks.length) add('bancos','BANCOS QUE APARECEN',[...new Set(banks)].slice(0,3).join(' · '));
+  return out;
+}
+
+function usePaymentProof(onId, enabled=true){
+  const [p,setP]=useState(null);
+  useEffect(()=>{
+    if(!enabled||!USE_FB||!db||!onId) return;
+    const u=db.collection(PROOF_COL).doc(onId).onSnapshot(s=>setP(s.exists?{id:s.id,...s.data()}:null),()=>{});
+    return ()=>{ try{u();}catch(e){} };
+  },[onId,enabled]);
+  return p;
+}
+// Lee el comprobante una sola vez por versión (proof.n) y guarda el resultado en el mismo documento.
+function useProofOcr(on, proof, cfg){
+  const [st,setSt]=useState({busy:false,err:''});
+  const running=useRef('');
+  const ver=proof?String(proof.n||1):'';
+  useEffect(()=>{
+    if(!proof||!proof.image) return;
+    if(proof.ocr&&String(proof.ocr.n)===ver) return;
+    if(running.current===on.id+':'+ver) return;
+    running.current=on.id+':'+ver;
+    setSt({busy:true,err:''});
+    ocrImage(proof.image).then(text=>{
+      const fields=parseTransferReceipt(text,{total:on.finalTotal,code:on.code,clabe:(cfg&&cfg.clabe||'').replace(/\D/g,'')});
+      return db.collection(PROOF_COL).doc(on.id).set({ocr:{n:ver,text:text.slice(0,4000),fields,at:FBts()}},{merge:true});
+    }).then(()=>setSt({busy:false,err:''}))
+      .catch(e=>{ running.current=''; setSt({busy:false,err:e.message||'No se pudo leer el comprobante.'}); });
+  },[on.id,ver]);
+  return st;
+}
+
+function ProofViewer({src,onClose}){
+  return (
+    <div onClick={onClose} style={{position:'fixed',inset:0,zIndex:400,background:'rgba(0,0,0,.85)',display:'flex',alignItems:'center',justifyContent:'center',padding:12}}>
+      <img src={src} alt="Comprobante de transferencia" style={{maxWidth:'100%',maxHeight:'100%',objectFit:'contain',borderRadius:8,background:'#fff'}}/>
+      <button onClick={onClose} style={{position:'absolute',top:12,right:12,background:'#fff',color:C.text,minHeight:40,padding:'6px 14px'}}>✕ Cerrar</button>
+    </div>
+  );
+}
+
+function PaymentReviewCard({on,user,cfg}){
+  const proof=usePaymentProof(on.id);
+  const ocr=useProofOcr(on,proof,cfg);
+  const [busy,setBusy]=useState(false);
+  const [view,setView]=useState(false);
+  const [rejecting,setRejecting]=useState(false);
+  const [reason,setReason]=useState('');
+  const [showText,setShowText]=useState(false);
+  const cust=on.customer||{};
+  const act=async(fn,msg)=>{ if(busy) return; setBusy(true); try{ await fn(); }catch(e){ alert(msg+': '+e.message); } setBusy(false); };
+  const fields=(proof&&proof.ocr&&proof.ocr.fields)||[];
+  const mins=Math.round(payWindowMs(cfg)/60000);
+  return (
+    <div className="fu pulsered" style={{background:'#fff',border:`2px solid ${C.amber}`,borderRadius:14,padding:'12px',marginBottom:12}}>
+      <div style={{display:'flex',alignItems:'center',gap:8,flexWrap:'wrap'}}>
+        <b style={{fontSize:16}}>💸 {on.code}</b>
+        <Badge txt={`Comprobante${(proof&&proof.n>1)?' #'+proof.n:''}`} color={C.amber} bg={C.amberL}/>
+        <span style={{marginLeft:'auto',fontSize:18,fontWeight:800,color:C.green}}>{$f(on.finalTotal||0)}</span>
+      </div>
+      <div style={{color:C.muted,fontSize:12.5,marginTop:3}}>👤 {cust.name} · 📞 {cust.phone} · {on.type==='delivery'?'🛵 Domicilio':'🛍️ Recoger'}</div>
+      <CopyChip label="CONCEPTO ESPERADO" value={transferConcept(on)}/>
+      {!proof ? <p style={{color:C.muted,fontSize:13,marginTop:10}}>Cargando comprobante…</p> : (
+        <div style={{display:'grid',gridTemplateColumns:'minmax(0,110px) minmax(0,1fr)',gap:10,marginTop:10,alignItems:'start'}}>
+          <button onClick={()=>setView(true)} style={{padding:0,background:'#fff',border:`1px solid ${C.border}`,borderRadius:10,overflow:'hidden',minHeight:0}} title="Ver comprobante completo">
+            <img src={proof.image} alt="Comprobante" style={{display:'block',width:'100%',maxHeight:220,objectFit:'cover',objectPosition:'top'}}/>
+            <span style={{display:'block',fontSize:11.5,fontWeight:700,color:C.blue,padding:'4px 0'}}>🔍 Ampliar</span>
+          </button>
+          <div style={{minWidth:0}}>
+            {proof.rastreo&&<CopyChip label="RASTREO QUE ESCRIBIÓ EL CLIENTE" value={String(proof.rastreo)}/>}
+            {ocr.busy&&<p style={{fontSize:13,color:C.blue,fontWeight:700,marginTop:6}}>⏳ Leyendo el comprobante…</p>}
+            {ocr.err&&<p style={{fontSize:12.5,color:C.red,marginTop:6}}>{ocr.err} Revisa la imagen a mano.</p>}
+            {fields.map(f=><CopyChip key={f.key} label={f.label+(f.tone==='good'?' ✓':f.tone==='bad'?(f.key==='monto'?` ✗ · ESPERADO ${$f(on.finalTotal||0)}`:' ✗'):'')} value={f.value} tone={f.tone}/>)}
+            {fields.some(f=>f.key==='rastreo')&&<p style={{fontSize:11.5,color:C.muted,marginTop:4}}>El lector puede confundir O con 0 o I con 1: compara la clave con la imagen antes de buscarla.</p>}
+            {!ocr.busy&&proof.ocr&&!fields.length&&<p style={{fontSize:12.5,color:C.muted,marginTop:6}}>No se encontraron datos de rastreo. Revisa la imagen a mano.</p>}
+            {proof.ocr&&proof.ocr.text&&(
+              <button onClick={()=>setShowText(!showText)} style={{marginTop:6,padding:'4px 8px',minHeight:30,fontSize:12,background:C.grayL,color:C.muted}}>{showText?'Ocultar texto leído':'Ver todo el texto leído'}</button>
+            )}
+            {showText&&<pre style={{whiteSpace:'pre-wrap',fontSize:11.5,background:'#fafaf8',border:`1px solid ${C.border}`,borderRadius:8,padding:8,marginTop:6,maxHeight:220,overflow:'auto',userSelect:'text'}}>{proof.ocr.text}</pre>}
+          </div>
+        </div>
+      )}
+      <div style={{background:C.amberL,color:'#7a4a00',borderRadius:10,padding:'8px 10px',fontSize:12.5,fontWeight:600,marginTop:10}}>
+        ⚠️ Confirma el depósito en la app del banco antes de marcarlo pagado: un comprobante se puede falsificar.
+        {' '}<a href="https://www.banxico.org.mx/cep/" target="_blank" rel="noopener" style={{color:C.blue}}>Validar en CEP Banxico</a>
+      </div>
+      {rejecting ? (
+        <div style={{marginTop:10}}>
+          <label style={olLbl}>¿QUÉ NO COINCIDE? (lo verá el cliente)</label>
+          <div style={{display:'flex',flexWrap:'wrap',gap:6}}>
+            {ONLINE_MISMATCH_REASONS.map(r=><button key={r} onClick={()=>setReason(r)} style={{padding:'6px 10px',minHeight:36,fontSize:12.5,background:reason===r?C.red:C.redL,color:reason===r?'#fff':C.red}}>{r}</button>)}
+          </div>
+          <input value={reason} onChange={e=>setReason(e.target.value)} placeholder="O escribe el motivo" maxLength={120} style={{marginTop:8}}/>
+          <div style={{display:'flex',gap:8,marginTop:8}}>
+            <button disabled={!reason.trim()||busy} onClick={()=>act(()=>mismatchOnlinePayment(on,reason.trim(),user),'No se pudo guardar')} style={{flex:2,background:C.red,color:'#fff'}}>Enviar al cliente</button>
+            <button onClick={()=>setRejecting(false)} style={{flex:1,background:C.grayL,color:C.muted}}>Volver</button>
+          </div>
+        </div>
+      ) : (
+        <div style={{display:'grid',gridTemplateColumns:'repeat(auto-fit,minmax(150px,1fr))',gap:8,marginTop:10}}>
+          <button disabled={busy||!proof} onClick={()=>act(()=>confirmOnlinePayment(on,user),'No se pudo confirmar')} style={{background:C.green,color:'#fff'}}>{busy?'Guardando…':'✓ Pago confirmado'}</button>
+          <button disabled={busy||!proof} onClick={()=>act(()=>pendingOnlinePayment(on,user),'No se pudo guardar')} style={{background:C.amber,color:'#fff',lineHeight:1.15}}>
+            🕓 Pago pendiente<span style={{display:'block',fontSize:11,fontWeight:600,opacity:.9}}>Pasa a cocina · reviso en {mins} min</span>
+          </button>
+          <button disabled={busy} onClick={()=>setRejecting(true)} style={{background:C.redL,color:C.red}}>✗ No coincide</button>
+        </div>
+      )}
+      {view&&proof&&<ProofViewer src={proof.image} onClose={()=>setView(false)}/>}
+    </div>
+  );
+}
+
+// Pedidos aceptados que esperan el comprobante del cliente.
+function AwaitingPaymentRow({on,user,now}){
+  const [busy,setBusy]=useState(false);
+  const left=(+on.payDeadline||0)-now;
+  const late=left<=0;
+  const act=async fn=>{ if(busy) return; setBusy(true); try{ await fn(); }catch(e){ alert(e.message); } setBusy(false); };
+  return (
+    <div className={late?'fu pulsered':''} style={{background:late?C.redL:'#fff',border:`${late?2:1}px solid ${late?C.red:C.border}`,borderRadius:12,padding:'10px 12px',marginBottom:8}}>
+      <div style={{display:'flex',alignItems:'center',gap:8,flexWrap:'wrap'}}>
+        <b>🌐 {on.code}</b>
+        <Badge txt={on.payStatus==='mismatch'?'Esperando otro comprobante':'Esperando pago'} color={C.amber} bg={C.amberL}/>
+        <span style={{marginLeft:'auto',fontWeight:800}}>{$f(on.finalTotal||0)}</span>
+      </div>
+      <div style={{color:late?C.red:C.muted,fontSize:12.5,marginTop:3,fontWeight:late?700:500}}>
+        👤 {(on.customer||{}).name} · 📞 {(on.customer||{}).phone} · {late?`⏰ Venció hace ${fmtLeft(left)} sin comprobante`:`quedan ${fmtLeft(left)} para pagar`}
+        {on.payStatus==='mismatch'&&on.payMismatchReason?` · Motivo: ${on.payMismatchReason}`:''}
+      </div>
+      {late&&(
+        <div style={{display:'flex',gap:8,marginTop:8}}>
+          <button disabled={busy} onClick={()=>act(()=>extendOnlinePayment(on,'payDeadline'))} style={{flex:1,background:C.amberL,color:C.amber}}>Esperar más</button>
+          <button disabled={busy} onClick={()=>{ if(confirm(`¿Cancelar el pedido ${on.code}? El cliente verá que no recibimos su pago.`)) act(()=>cancelUnpaidOnlineOrder(on,user)); }} style={{flex:1,background:C.red,color:'#fff'}}>Cancelar pedido</button>
+        </div>
+      )}
+    </div>
+  );
+}
+
+// Ya en cocina con "Pago pendiente": recordatorio para volver a verificar.
+function PendingPaymentRow({on,user,now,cfg}){
+  const proof=usePaymentProof(on.id);
+  const [busy,setBusy]=useState(false);
+  const [view,setView]=useState(false);
+  const left=(+on.payPendingUntil||0)-now;
+  const late=left<=0;
+  const act=async fn=>{ if(busy) return; setBusy(true); try{ await fn(); }catch(e){ alert(e.message); } setBusy(false); };
+  // Primero la clave que escribió el cliente; si no hay, la que leyó el OCR.
+  const ocrR=proof&&proof.ocr&&(proof.ocr.fields||[]).find(f=>f.key==='rastreo');
+  const rastreo=proof&&proof.rastreo?{value:String(proof.rastreo)}:ocrR;
+  return (
+    <div className={late?'fu pulsered':''} style={{background:late?C.amberL:'#fff',border:`${late?2:1}px solid ${C.amber}`,borderRadius:12,padding:'10px 12px',marginBottom:8}}>
+      <div style={{display:'flex',alignItems:'center',gap:8,flexWrap:'wrap'}}>
+        <b>🕓 {on.code}</b>
+        {on.orderNumber&&<span style={{fontSize:11,color:'#b0ada5',fontWeight:600}}>#{on.orderNumber}</span>}
+        <Badge txt="Pago pendiente" color={C.amber} bg={C.amberL}/>
+        <span style={{marginLeft:'auto',fontWeight:800}}>{$f(on.finalTotal||0)}</span>
+      </div>
+      <div style={{color:late?'#7a4a00':C.muted,fontSize:12.5,marginTop:3,fontWeight:late?700:500}}>
+        Ya está en cocina · {late?`⏰ Toca volver a verificar el depósito (hace ${fmtLeft(left)})`:`vuelve a verificar en ${fmtLeft(left)}`} · marcó {on.payPendingBy||'—'}
+      </div>
+      {rastreo&&<CopyChip label="CLAVE DE RASTREO" value={rastreo.value}/>}
+      <div style={{display:'flex',gap:8,marginTop:8,flexWrap:'wrap'}}>
+        {proof&&<button onClick={()=>setView(true)} style={{flex:'1 1 100px',background:C.blueL,color:C.blue}}>🔍 Comprobante</button>}
+        <button disabled={busy} onClick={()=>act(()=>confirmOnlinePayment(on,user))} style={{flex:'1 1 100px',background:C.green,color:'#fff'}}>✓ Ya llegó</button>
+        {late&&<button disabled={busy} onClick={()=>act(()=>extendOnlinePayment(on,'payPendingUntil'))} style={{flex:'1 1 100px',background:C.amberL,color:C.amber}}>Esperar más</button>}
+        <button disabled={busy} onClick={()=>{ if(confirm('¿Marcar que el depósito NO llegó? El pedido sigue su curso; cóbralo al entregar o habla con el cliente.')) act(()=>unpaidOnlinePayment(on,user)); }} style={{flex:'1 1 100px',background:C.redL,color:C.red}}>✗ No llegó</button>
+      </div>
+      {view&&proof&&<ProofViewer src={proof.image} onClose={()=>setView(false)}/>}
+    </div>
+  );
+}
+
+
 function OnlineOrderCard({on,user}){
   const isDel=on.type==='delivery';
   const lines=resolveOnlineItems(on);
@@ -2515,7 +2876,7 @@ function OnlineOrderCard({on,user}){
     try{ await rejectOnlineOrder(on,reason.trim(),user); }catch(e){ alert('Error: '+e.message); setBusy(false); }
   };
   const release=async()=>{
-    try{ await db.collection(ONLINE_COL).doc(on.id).update({status:'pending',acceptingBy:'',updatedAt:FBts()}); }catch(e){ alert(e.message); }
+    try{ await db.collection(ONLINE_COL).doc(on.id).update({status:on.payStatus?'awaiting_payment':'pending',acceptingBy:'',updatedAt:FBts()}); }catch(e){ alert(e.message); }
   };
 
   return (
@@ -2601,7 +2962,7 @@ function OnlineOrderCard({on,user}){
             <b style={{fontSize:16,color:C.green}}>{$f(sub+env+ivaAmt)}</b>
           </div>
           <div style={{display:'flex',gap:8,marginTop:10}}>
-            <button onClick={accept} disabled={busy} style={{flex:1,background:C.green,color:'#fff'}}>{busy?'Aceptando…':'✓ Aceptar y mandar a cocina'}</button>
+            <button onClick={accept} disabled={busy} style={{flex:1,background:C.green,color:'#fff'}}>{busy?'Aceptando…':pay.method==='transferencia'?'✓ Aceptar y esperar el pago':'✓ Aceptar y mandar a cocina'}</button>
             <button onClick={()=>setRejecting(true)} disabled={busy} style={{flex:.45,background:C.redL,color:C.red}}>✕ Rechazar</button>
           </div>
         </div>
@@ -2637,6 +2998,9 @@ function OnlineTrackingRow({on,user}){
             <b>🌐 {on.code}</b>
             {on.orderNumber&&<span style={{fontSize:11,color:'#b0ada5',fontWeight:600}}>#{on.orderNumber}</span>}
             <Badge txt={st.txt} color={st.c} bg={st.bg}/>
+            {on.payStatus==='confirmed'&&<Badge txt="💸 Transferencia confirmada" color={C.green} bg={C.greenL}/>}
+            {on.payStatus==='pending'&&<Badge txt="🕓 Pago pendiente" color={C.amber} bg={C.amberL}/>}
+            {on.payStatus==='unpaid'&&<Badge txt="⚠️ Depósito no llegó · cobrar" color={C.red} bg={C.redL}/>}
             {on.scheduledTime&&<span style={{fontSize:12,color:'#7a4a00',fontWeight:700}}>⏰ Pidió para las {on.scheduledTime}</span>}
           </div>
           <div style={{color:C.muted,fontSize:12.5,marginTop:3}}>
@@ -2694,8 +3058,12 @@ function OnlineStorePanel({cfg}){
         active:!!form.spActive, name, id:prev.id&&prev.name===name?prev.id:'esp_'+Date.now().toString(36),
         ingredients:spIngredients.slice(0,20).map(x=>(x.charAt(0).toUpperCase()+x.slice(1)).slice(0,40)), price:spPrice, extras:spExtras.ok.slice(0,ONLINE_MAX_EXTRAS),
       }:null;
+      const clabe=String(form.clabe||'').replace(/\D/g,'');
+      if(clabe&&clabe.length!==18&&!confirm(`La CLABE tiene ${clabe.length} dígitos (deben ser 18). ¿Guardar de todos modos?`)){ setSaving(false); return; }
       await saveOnlineConfig({opensAt:form.opensAt,closesAt:form.closesAt,whatsapp:(form.whatsapp||'').trim(),
-        transferInfo:(form.transferInfo||'').trim(),notice:(form.notice||'').trim(),special});
+        transferInfo:(form.transferInfo||'').trim(),notice:(form.notice||'').trim(),special,
+        bankName:(form.bankName||'').trim(),clabe,bankHolder:(form.bankHolder||'').trim(),
+        payWindowMin:Math.max(1,Math.min(180,parseInt(form.payWindowMin,10)||ONLINE_PAY_WINDOW_DEFAULT))});
       setDirty(false);
     }catch(e){ alert('No se pudo guardar: '+e.message); }
     setSaving(false);
@@ -2749,8 +3117,19 @@ function OnlineStorePanel({cfg}){
         </div>
         <label style={olLbl}>WHATSAPP DEL RESTAURANTE (10 dígitos)</label>
         <input value={form.whatsapp||''} onChange={e=>set('whatsapp',e.target.value)} placeholder="Ej. 7771234567" inputMode="tel"/>
-        <label style={olLbl}>DATOS PARA TRANSFERENCIA (se muestran al aceptar)</label>
-        <textarea rows={3} value={form.transferInfo||''} onChange={e=>set('transferInfo',e.target.value)} placeholder={'Banco · CLABE · A nombre de'}/>
+        <p style={{fontWeight:700,fontSize:13.5,marginTop:14}}>💸 Datos para transferencia</p>
+        <p style={{color:C.muted,fontSize:12,margin:'2px 0 0'}}>El cliente los ve con botón de copiar después de que aceptas su pedido. Concepto: “Pago de” + código del pedido.</p>
+        <div style={{display:'grid',gridTemplateColumns:'repeat(auto-fit,minmax(180px,1fr))',gap:10}}>
+          <div><label style={olLbl}>BANCO</label><input value={form.bankName||''} onChange={e=>set('bankName',e.target.value)} placeholder="Ej. BBVA" maxLength={40}/></div>
+          <div><label style={olLbl}>CLABE (18 dígitos)</label><input value={form.clabe||''} onChange={e=>set('clabe',e.target.value.replace(/[^0-9 ]/g,''))} placeholder="000 000 00000000000 0" inputMode="numeric" maxLength={24}/></div>
+        </div>
+        <label style={olLbl}>A NOMBRE DE</label>
+        <input value={form.bankHolder||''} onChange={e=>set('bankHolder',e.target.value)} placeholder="Titular de la cuenta" maxLength={80}/>
+        <div style={{display:'grid',gridTemplateColumns:'repeat(auto-fit,minmax(180px,1fr))',gap:10}}>
+          <div><label style={olLbl}>MINUTOS PARA PAGAR / VOLVER A VERIFICAR</label><input type="number" min={1} max={180} value={form.payWindowMin??15} onChange={e=>set('payWindowMin',e.target.value)} inputMode="numeric"/></div>
+        </div>
+        <label style={olLbl}>NOTA PARA TRANSFERENCIAS (opcional)</label>
+        <textarea rows={2} value={form.transferInfo||''} onChange={e=>set('transferInfo',e.target.value)} placeholder={'Ej. También aceptamos depósito en OXXO a la tarjeta …'}/>
         <label style={olLbl}>AVISO EN LA APP (opcional)</label>
         <input value={form.notice||''} onChange={e=>set('notice',e.target.value)} placeholder="Ej. Hoy hay tacos de pastor 🌮" maxLength={140}/>
 
@@ -2828,15 +3207,21 @@ function PedidosEnLinea({user,onBack,onLogout}){
   const active=useActiveOnlineOrders();
   const cfg=useOnlineConfig();
   const [tab,setTab]=useState('pedidos');
-  const pending=active.filter(o=>o.status==='pending'||o.status==='accepting');
+  const now=useNowTick();
+  const pending=active.filter(o=>(o.status==='pending'||o.status==='accepting')&&!(o.status==='accepting'&&o.payStatus));
   const quality=active.filter(o=>o.status==='quality_check');
-  const tracking=active.filter(o=>!['pending','accepting','quality_check'].includes(o.status)).reverse();
+  // Transferencias: comprobantes por revisar, pedidos esperando pago y pagos pendientes ya en cocina.
+  const payReview=active.filter(o=>o.status==='awaiting_payment'&&o.payStatus==='review');
+  const payWaiting=active.filter(o=>(o.status==='awaiting_payment'&&o.payStatus!=='review')||(o.status==='accepting'&&o.payStatus));
+  const payPending=active.filter(o=>o.orderId&&o.payStatus==='pending');
+  const tracking=active.filter(o=>!['pending','accepting','quality_check','awaiting_payment'].includes(o.status)).reverse();
+  const attention=pending.length+quality.length+payReview.length;
   return (
     <div style={{display:'flex',flexDirection:'column',minHeight:'100%',background:C.bg}}>
       <TopBar user={user} back={onBack} onLogout={onLogout} title="Pedidos en línea"
         right={<button onClick={onBack} style={{padding:'8px 14px',background:'#fff',color:C.green,borderRadius:9,fontSize:14,minHeight:40}}>← Pedidos</button>}/>
       <div style={{display:'flex',gap:6,padding:'10px 14px',background:C.card,borderBottom:`1px solid ${C.border}`}}>
-        {[['pedidos',`🌐 Pedidos${pending.length+quality.length?` (${pending.length+quality.length})`:''}`],['tienda','🏪 Tienda y agotados']].map(([k,l])=>(
+        {[['pedidos',`🌐 Pedidos${attention?` (${attention})`:''}`],['tienda','🏪 Tienda y agotados']].map(([k,l])=>(
           <button key={k} onClick={()=>setTab(k)}
             style={{flex:1,minHeight:42,fontSize:14,background:tab===k?C.green:'#eeecea',color:tab===k?'#fff':C.muted}}>{l}</button>
         ))}
@@ -2851,19 +3236,37 @@ function PedidosEnLinea({user,onBack,onLogout}){
                 🔴 La app de clientes está pausada. Actívala en “Tienda y agotados”.
               </div>
             )}
+            {payReview.length>0&&(
+              <>
+                <p style={{color:C.amber,fontSize:12,fontWeight:800,letterSpacing:.5,margin:'0 2px 8px'}}>💸 COMPROBANTES POR VERIFICAR ({payReview.length})</p>
+                {payReview.map(on=><PaymentReviewCard key={on.id} on={on} user={user} cfg={cfg}/>)}
+              </>
+            )}
+            {payPending.length>0&&(
+              <>
+                <p style={{color:C.amber,fontSize:12,fontWeight:800,letterSpacing:.5,margin:'0 2px 8px'}}>🕓 PAGOS PENDIENTES DE VERIFICAR ({payPending.length})</p>
+                {payPending.map(on=><PendingPaymentRow key={on.id} on={on} user={user} now={now} cfg={cfg}/>)}
+              </>
+            )}
             {quality.length>0&&(
               <>
                 <p style={{color:C.purple,fontSize:12,fontWeight:800,letterSpacing:.5,margin:'0 2px 8px'}}>🔍 REVISIÓN DE CALIDAD ({quality.length})</p>
                 {quality.map(on=><OnlineTrackingRow key={on.id} on={on} user={user}/>)}
               </>
             )}
-            {pending.length===0 ? (quality.length>0 ? null :
+            {pending.length===0 ? ((quality.length+payReview.length+payPending.length+payWaiting.length)>0 ? null :
               <div style={{textAlign:'center',padding:'2.5rem 1rem'}}>
                 <div style={{fontSize:48,marginBottom:10}}>🌐</div>
                 <p style={{color:C.muted,fontSize:16,fontWeight:600}}>Sin pedidos nuevos de la app</p>
                 <p style={{color:'#c0bdb5',fontSize:13,marginTop:6}}>Cuando llegue uno sonará un aviso aquí y en “Mis Pedidos”.</p>
               </div>
             ) : pending.map(on=><OnlineOrderCard key={on.id} on={on} user={user}/>)}
+            {payWaiting.length>0&&(
+              <>
+                <p style={{color:C.muted,fontSize:12,fontWeight:700,letterSpacing:.5,margin:'18px 2px 8px'}}>⏳ ESPERANDO TRANSFERENCIA DEL CLIENTE ({payWaiting.length})</p>
+                {payWaiting.map(on=><AwaitingPaymentRow key={on.id} on={on} user={user} now={now}/>)}
+              </>
+            )}
             {tracking.length>0&&(
               <>
                 <p style={{color:C.muted,fontSize:12,fontWeight:700,letterSpacing:.5,margin:'18px 2px 8px'}}>EN CURSO · EL CLIENTE VE ESTE ESTADO</p>
@@ -2907,7 +3310,19 @@ function MeseroApp({user,onLogout,onSwitchRole}) {
   const onlineActive=useActiveOnlineOrders();
   const onlinePending=onlineActive.filter(o=>o.status==='pending');
   const onlineQuality=onlineActive.filter(o=>o.status==='quality_check');
-  const onlineAlert=onlinePending.length+onlineQuality.length;
+  const meseroNow=useNowTick(20000);
+  const onlinePay=onlineActive.filter(o=>o.status==='awaiting_payment'&&o.payStatus==='review');
+  // Pagos pendientes cuyo tiempo de verificación ya venció.
+  const onlinePayDue=onlineActive.filter(o=>o.orderId&&o.payStatus==='pending'&&(+o.payPendingUntil||0)<=meseroNow);
+  const onlineAlert=onlinePending.length+onlineQuality.length+onlinePay.length+onlinePayDue.length;
+  const paySeen=React.useRef(null);
+  useEffect(()=>{
+    const ids=[...onlinePay.map(o=>o.id+':'+(o.proofCount||1)),...onlinePayDue.map(o=>o.id+':due')];
+    if(paySeen.current===null){ paySeen.current=new Set(ids); return; }
+    const nuevos=ids.filter(id=>!paySeen.current.has(id));
+    ids.forEach(id=>paySeen.current.add(id));
+    if(nuevos.length>0) playOnlineOrderSound();
+  },[onlinePay.map(o=>o.id+':'+(o.proofCount||1)).join('|')+'#'+onlinePayDue.map(o=>o.id).join('|')]);
   const qualitySeen=React.useRef(null);
   useEffect(()=>{
     const ids=onlineQuality.map(o=>o.id);
@@ -3089,6 +3504,20 @@ function MeseroApp({user,onLogout,onSwitchRole}) {
               <span style={{display:'block',color:C.muted,fontSize:12.5,fontWeight:500}}>Toca para revisarlo y aceptarlo</span>
             </span>
             <span style={{color:C.red,fontSize:22}}>›</span>
+          </button>
+        )}
+        {(onlinePay.length+onlinePayDue.length)>0&&(
+          <button onClick={()=>setShowOnline(true)} className="fu pulsered"
+            style={{width:'100%',display:'flex',alignItems:'center',gap:12,background:C.amberL,border:`2px solid ${C.amber}`,borderRadius:14,padding:'12px 14px',marginBottom:12,textAlign:'left'}}>
+            <span style={{fontSize:26}}>💸</span>
+            <span style={{flex:1}}>
+              <span style={{display:'block',color:'#7a4a00',fontSize:15}}>
+                {[onlinePay.length?(onlinePay.length===1?'1 comprobante por verificar':`${onlinePay.length} comprobantes por verificar`):'',
+                  onlinePayDue.length?(onlinePayDue.length===1?'1 pago pendiente por revisar':`${onlinePayDue.length} pagos pendientes por revisar`):''].filter(Boolean).join(' · ')}
+              </span>
+              <span style={{display:'block',color:C.muted,fontSize:12.5,fontWeight:500}}>Transferencias de la app · toca para revisarlas</span>
+            </span>
+            <span style={{color:C.amber,fontSize:22}}>›</span>
           </button>
         )}
         {onlineQuality.length>0&&(
@@ -3471,7 +3900,8 @@ function OrderDetail({order,user,onBack,onLogout}) {
   const [billeteInput,setBilleteInput]=useState('');
   const [changePayMethod,setChangePayMethod]=useState('efectivo');
   const [cancelOrder,setCancelOrder]=useState(false);
-  const [payMethod,setPayMethod]=useState('efectivo');
+  // Pedidos de la app pagados por transferencia: el cobro ya sugiere "transferencia".
+  const [payMethod,setPayMethod]=useState(order.onlinePayMethod==='transferencia'?'transferencia':'efectivo');
   const [mixtoEfectivo,setMixtoEfectivo]=useState('');
   const [mixtoTransfer,setMixtoTransfer]=useState('');
   const [changingType,setChangingType]=useState(false);

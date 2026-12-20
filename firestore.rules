@@ -42,5 +42,20 @@ service cloud.firestore {
       allow list, update: if true;
       allow delete: if false;
     }
+
+    // Comprobantes de transferencia (los sube el cliente; el POS guarda aquí lo que leyó el OCR).
+    // El id es el mismo del pedido en línea, y solo se aceptan mientras el pedido espera su pago.
+    match /payment_proofs/{orderId} {
+      allow get: if true;
+      allow list: if false;
+      allow create, update: if
+        request.resource.data.keys().hasOnly(['image','width','height','rastreo','n','orderCode','uploadedAt','ocr'])
+        && request.resource.data.image is string
+        && request.resource.data.image.size() < 750000
+        && request.resource.data.image.matches('^data:image/(jpeg|png|webp);base64,.*')
+        && exists(/databases/$(database)/documents/online_orders/$(orderId))
+        && get(/databases/$(database)/documents/online_orders/$(orderId)).data.status in ['awaiting_payment','accepted','preparing','quality_check','ready','on_the_way','arrived'];
+      allow delete: if false;
+    }
   }
 }
