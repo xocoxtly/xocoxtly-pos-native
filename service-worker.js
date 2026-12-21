@@ -13,7 +13,7 @@
 //   librerias de CDN (react, firebase, jspdf) → cache-first (URLs versionadas)
 //   Firestore / FCM / cualquier API         → SIN interceptar (streams de larga vida)
 
-const VERSION      = 'v10';
+const VERSION      = 'v11';
 const SHELL_CACHE  = 'xocoxtly-shell-' + VERSION;
 const ASSET_CACHE  = 'xocoxtly-assets-' + VERSION;
 const VENDOR_CACHE = 'xocoxtly-vendor-' + VERSION;

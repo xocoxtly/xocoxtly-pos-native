@@ -36,6 +36,8 @@ service cloud.firestore {
         && request.resource.data.items.size() <= 40
         && request.resource.data.customer.phone is string
         && request.resource.data.customer.phone.size() == 10
+        && (!('id' in request.resource.data.customer)
+            || (request.resource.data.customer.id is string && request.resource.data.customer.id.size() <= 12))
         && (!('location' in request.resource.data) || request.resource.data.location == null
             || (request.resource.data.location.lat is number && request.resource.data.location.lng is number))
         && (!('groups' in request.resource.data) || (request.resource.data.groups is list && request.resource.data.groups.size() <= 12))

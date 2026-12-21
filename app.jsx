@@ -563,6 +563,12 @@ function redeemPoints(price){
 function normalizeClientKey(name){
   return (name||'').toLowerCase().normalize('NFD').replace(/[\u0300-\u036f]/g,'').trim().replace(/\s+/g,'-');
 }
+// ID único del cliente de la app (XC-XXXXXXXX). Si la orden lo trae, los puntos se guardan con ese ID
+// y no con el nombre, así el cliente se reconoce aunque cambie su nombre o teléfono.
+const APP_ID_RE=/^XC-[ACDEFGHJKMNPQRTUVWXY2-9]{8}$/;
+function clientKeyOf(o){ return (o&&APP_ID_RE.test(o.clientAppId||''))?o.clientAppId:normalizeClientKey(o&&o.clientName); }
+const fmtAppId=id=>String(id||'').replace(/^(XC-)(\w{4})(\w{4})$/,'$1$2 $3');
+function appClientFields(o){ return (o&&APP_ID_RE.test(o.clientAppId||''))?{appId:o.clientAppId,phone:o.clientPhone||''}:{}; }
 
 // Hook: listen to the last cut time (any day — defines current jornada)
 function useLastCut(){
@@ -2173,7 +2179,7 @@ function ClosedOrderDetail({order,user,onBack,onLogout}) {
      · OnlineOrderSync refleja el avance real de la orden (cocina, listo,
        repartidor, cerrado) en `online_orders.status` para que el cliente lo vea.
    La disponibilidad (agotados, horario, recibiendo pedidos, WhatsApp, datos de
-   transferencia) vive en `config/online_store` y se edita en la pestaña Tienda.
+   transferencia) vive en `config/online_store` y se edita en Gerencia → 🏪 Tienda (solo Gerencia).
    Todo esto requiere Firebase; en modo local queda oculto.                    */
 const ONLINE_COL = 'online_orders';
 const ONLINE_CFG_DOC = 'online_store';
@@ -2555,14 +2561,14 @@ async function closePrepaidOrder(orderId, items){
   try{
     const earned=items.filter(i=>i.status!=='cancelled').reduce((a,i)=>a+earnPoints(i.price||0),0);
     if(earned<=0) return;
-    const ck=normalizeClientKey(cName);
+    const ck=clientKeyOf(data);
     const cRef=db.collection('clients').doc(ck);
     const cSnap=await cRef.get();
     if(cSnap.exists){
       const prev=cSnap.data()||{};
-      await cRef.update({points:(prev.points||0)+earned,totalOrders:(prev.totalOrders||0)+1,totalSpent:(prev.totalSpent||0)+total,lastVisit:FBts(),updatedAt:FBts(),name:cName});
+      await cRef.update({points:(prev.points||0)+earned,totalOrders:(prev.totalOrders||0)+1,totalSpent:(prev.totalSpent||0)+total,lastVisit:FBts(),updatedAt:FBts(),name:cName,...appClientFields(data)});
     } else {
-      await cRef.set({name:cName,key:ck,points:earned,totalOrders:1,totalSpent:total,createdAt:FBts(),lastVisit:FBts(),updatedAt:FBts()});
+      await cRef.set({name:cName,key:ck,points:earned,totalOrders:1,totalSpent:total,createdAt:FBts(),lastVisit:FBts(),updatedAt:FBts(),...appClientFields(data)});
     }
     await db.collection('point_transactions').add({clientId:ck,clientName:cName,type:'earn',points:earned,orderId,orderTotal:total,createdAt:FBts(),createdBy:'App (pago en línea)'});
   }catch(e){ console.warn('[Xocoxtly] puntos:',e.message); }
@@ -2616,6 +2622,7 @@ async function createOnlineKitchenOrder(on, {deliveryCost, ivaApplied}, user, on
       deliveryCost:env, deliveryTime:on.scheduledTime||'', orderNote,   // solo si el cliente programó hora
       ivaApplied:!!ivaApplied, iva,
       channel:'app', onlineOrderId:on.id, onlineCode:on.code, clientPhone:cust.phone||'',
+      ...(APP_ID_RE.test(cust.id||'')?{clientAppId:cust.id}:{}),
       onlinePayMethod:pay.method||'efectivo',
       ...(onlineGroupNames(on).length>1?{personGroups:onlineGroupNames(on)}:{}),
       ...(pay.method==='transferencia'?{transferStatus:onPatch.payStatus||'pending'}:{}),
@@ -3119,6 +3126,7 @@ function OnlineOrderCard({on,user}){
       </div>
       <div style={{marginTop:8,fontSize:15,fontWeight:700}}>👤 {cust.name||'Sin nombre'}
         {cust.phone&&<a href={`tel:${cust.phone}`} style={{marginLeft:10,color:C.blue,fontWeight:600,fontSize:14}}>📞 {cust.phone}</a>}
+        {APP_ID_RE.test(cust.id||'')&&<span title="ID único del cliente en la app" style={{marginLeft:10,fontFamily:'ui-monospace,Menlo,Consolas,monospace',fontSize:12.5,fontWeight:700,color:C.muted,background:'#f1efe9',borderRadius:6,padding:'2px 7px'}}>🆔 {fmtAppId(cust.id)}</span>}
       </div>
       {isDel&&<div style={{color:C.text,fontSize:14,marginTop:4}}>📍 {on.address}{on.addressRef&&<span style={{color:C.muted}}> ({on.addressRef})</span>}</div>}
       {isDel&&<div style={{marginTop:6}}>{validLoc(on.location)
@@ -3501,19 +3509,17 @@ function PedidosEnLinea({user,onBack,onLogout}){
       <TopBar user={user} back={onBack} onLogout={onLogout} title="Pedidos en línea"
         right={<button onClick={onBack} style={{padding:'8px 14px',background:'#fff',color:C.green,borderRadius:9,fontSize:14,minHeight:40}}>← Pedidos</button>}/>
       <div style={{display:'flex',gap:6,padding:'10px 14px',background:C.card,borderBottom:`1px solid ${C.border}`}}>
-        {[['pedidos',`🌐 Pedidos${attention?` (${attention})`:''}`],['tienda','🏪 Tienda y agotados']].map(([k,l])=>(
-          <button key={k} onClick={()=>setTab(k)}
-            style={{flex:1,minHeight:42,fontSize:14,background:tab===k?C.green:'#eeecea',color:tab===k?'#fff':C.muted}}>{l}</button>
-        ))}
+        <div style={{flex:1,minHeight:42,fontSize:14,fontWeight:700,display:'flex',alignItems:'center',justifyContent:'center',borderRadius:9,background:C.green,color:'#fff'}}>
+          🌐 Pedidos{attention?` (${attention})`:''}
+        </div>
       </div>
       <div style={{flex:1,overflowY:'auto',padding:14,paddingBottom:80}}>
         {!USE_FB ? <p style={{color:C.muted,textAlign:'center',padding:'3rem 1rem'}}>Los pedidos en línea solo funcionan con Firebase.</p>
-        : tab==='tienda' ? <OnlineStorePanel cfg={cfg}/>
         : (
           <>
             {!cfg.acceptingOrders&&(
               <div style={{background:C.redL,color:C.red,borderRadius:10,padding:'8px 12px',fontSize:13,fontWeight:600,marginBottom:12}}>
-                🔴 La app de clientes está pausada. Actívala en “Tienda y agotados”.
+                🔴 La app de clientes está pausada. Solo Gerencia puede activarla (Gerencia → 🏪 Tienda).
               </div>
             )}
             {payReview.length>0&&(
@@ -4233,8 +4239,8 @@ function OrderDetail({order,user,onBack,onLogout}) {
 
   useEffect(()=>{
     const cName=(ord.clientName||'').trim();
-    if(!cName){ setClientPoints(null); return; }
-    const ck=normalizeClientKey(cName);
+    if(!cName&&!ord.clientAppId){ setClientPoints(null); return; }
+    const ck=clientKeyOf(ord);
     let unsub;
     try{
       unsub=store.collection('clients').doc(ck)
@@ -4244,7 +4250,7 @@ function OrderDetail({order,user,onBack,onLogout}) {
         });
     }catch(e){ setClientPoints(null); }
     return()=>{ try{ if(unsub) unsub(); }catch(e){} };
-  },[ord.clientName]);
+  },[ord.clientName,ord.clientAppId]);
 
   const cartItems    = items.filter(i=>i.status==='cart');
   const activeItems  = items.filter(i=>i.status!=='cancelled');
@@ -4403,7 +4409,7 @@ function OrderDetail({order,user,onBack,onLogout}) {
       // ── Fidelización: earn points for named client
       const cName=(ord.clientName||'').trim();
       if(cName){
-        const ck=normalizeClientKey(cName);
+        const ck=clientKeyOf(ord);
         const earnedPts=activeItems.reduce((s,i)=>s+earnPoints(i.price||0),0);
         if(earnedPts>0){
           const cRef=store.collection('clients').doc(ck);
@@ -4415,13 +4421,13 @@ function OrderDetail({order,user,onBack,onLogout}) {
               totalOrders:(prev.totalOrders||0)+1,
               totalSpent:(prev.totalSpent||0)+total,
               lastVisit:FBts(),updatedAt:FBts(),
-              name:cName,
+              name:cName,...appClientFields(ord),
             });
           } else {
             await cRef.set({
               name:cName,key:ck,points:earnedPts,
               totalOrders:1,totalSpent:total,
-              createdAt:FBts(),lastVisit:FBts(),updatedAt:FBts(),
+              createdAt:FBts(),lastVisit:FBts(),updatedAt:FBts(),...appClientFields(ord),
             });
           }
           await store.collection('point_transactions').add({
@@ -5858,6 +5864,7 @@ function GerenciaApp({user,onLogout,onSwitchRole}) {
   const [clientTx,setClientTx]=useState([]);
   const [showResetConfirm,setShowResetConfirm]=useState(false);
   const [resetBusy,setResetBusy]=useState(false);
+  const onlineCfg=useOnlineConfig(); // Tienda y agotados: solo Gerencia
 
   const handleGenerateCode=async()=>{
     setGenBusy(true);
@@ -6206,7 +6213,7 @@ function GerenciaApp({user,onLogout,onSwitchRole}) {
 
       {/* Tabs */}
       <div style={{background:C.card,borderBottom:`1px solid ${C.border}`,display:'flex',flexShrink:0}}>
-        {[['dashboard','📊 Dashboard'],['pedidos','🍽️ Pedidos'],['historial','📋 Historial'],['fidelizacion','⭐ Clientes']].map(([k,l])=>(
+        {[['dashboard','📊 Dashboard'],['pedidos','🍽️ Pedidos'],['historial','📋 Historial'],['fidelizacion','⭐ Clientes'],['tienda','🏪 Tienda']].map(([k,l])=>(
           <button key={k} onClick={()=>setTab(k)}
             style={{flex:1,padding:'13px 8px',background:'none',color:tab===k?C.green:C.muted,borderBottom:`2.5px solid ${tab===k?C.green:'transparent'}`,borderRadius:0,fontSize:14,minHeight:50,fontWeight:tab===k?700:500}}>
             {l}
@@ -6215,6 +6222,8 @@ function GerenciaApp({user,onLogout,onSwitchRole}) {
       </div>
 
       <div style={{flex:1,overflowY:'auto',overflowX:'auto',padding:14,paddingBottom:80,WebkitOverflowScrolling:'touch'}}>
+        {tab==='tienda'&&(USE_FB?<OnlineStorePanel cfg={onlineCfg}/>:<p style={{color:C.muted,textAlign:'center',padding:'3rem 1rem'}}>La tienda en línea solo funciona con Firebase.</p>)}
+        {tab!=='tienda'&&(<>
         {/* Date selector */}
         <div style={{display:'flex',gap:7,marginBottom:12,flexWrap:'wrap',alignItems:'center'}}>
           {[{k:'today',l:'Hoy'},{k:'all',l:'Todo'}].map(({k,l})=>(
@@ -6263,6 +6272,7 @@ function GerenciaApp({user,onLogout,onSwitchRole}) {
             📅 Mostrando: {showingDate==='all'?'todos los registros':showingDate}
           </div>
         )}
+        </>)}
 
         {tab==='dashboard'&&(
           <div>
@@ -6524,6 +6534,7 @@ function GerenciaApp({user,onLogout,onSwitchRole}) {
                       <div style={{width:42,height:42,borderRadius:21,background:'#fef3c7',display:'flex',alignItems:'center',justifyContent:'center',fontSize:18,flexShrink:0}}>👤</div>
                       <div style={{flex:1}}>
                         <p style={{fontWeight:700,fontSize:15,color:C.text}}>{cl.name}</p>
+                        {cl.appId&&<p style={{fontFamily:'ui-monospace,Menlo,Consolas,monospace',fontSize:12,color:C.muted,marginTop:2}}>📱 App · 🆔 {fmtAppId(cl.appId)}{cl.phone?` · 📞 ${cl.phone}`:''}</p>}
                         <div style={{display:'flex',gap:10,flexWrap:'wrap',marginTop:3}}>
                           <span style={{color:C.muted,fontSize:12}}>{cl.totalOrders||0} visitas</span>
                           <span style={{color:C.green,fontSize:12}}>${(cl.totalSpent||0).toFixed(0)} consumido</span>
